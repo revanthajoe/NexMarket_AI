@@ -1,5 +1,6 @@
 "use client";
 
+import { parseApiDate } from "@/lib/datetime";
 import { useCallback, useEffect, useState } from "react";
 import toast from "react-hot-toast";
 import { Loader2, TrendingUp, BarChart3, Activity, RefreshCw, AlertTriangle } from "lucide-react";
@@ -23,7 +24,7 @@ const ALL_CAMPAIGNS = "";
 
 function formatWhen(iso: string | null): string {
   if (!iso) return "never";
-  const d = new Date(iso.endsWith("Z") ? iso : `${iso}Z`);
+  const d = parseApiDate(iso);
   const mins = Math.round((Date.now() - d.getTime()) / 60000);
   if (mins < 1) return "just now";
   if (mins < 60) return `${mins}m ago`;

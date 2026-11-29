@@ -1,5 +1,6 @@
 "use client";
 
+import { parseApiDate } from "@/lib/datetime";
 import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { api, Campaign } from "@/lib/api";
@@ -141,7 +142,7 @@ export default function CampaignsPage() {
                     </span>
                     <span className="text-xs text-slate-400 flex items-center gap-1">
                       <Clock size={10} />
-                      {formatDistanceToNow(new Date(c.created_at), { addSuffix: true })}
+                      {formatDistanceToNow(parseApiDate(c.created_at), { addSuffix: true })}
                     </span>
                   </div>
                 </div>

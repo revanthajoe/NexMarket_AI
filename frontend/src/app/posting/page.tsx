@@ -1,9 +1,12 @@
 "use client";
 
+import { parseApiDate } from "@/lib/datetime";
 import { useEffect, useState } from "react";
 import toast from "react-hot-toast";
 import { Loader2, Send, Activity, RefreshCw, BarChart3, AlertTriangle } from "lucide-react";
 import { api, Campaign, IntegrationStatus, SocialPost } from "@/lib/api";
+import { DuplicateRiskDialog } from "@/components/posting/DuplicateRiskDialog";
+import { retryWithAcknowledgement } from "@/lib/retryFlow";
 
 export default function PostingStudioPage() {
   const [campaigns, setCampaigns] = useState<Campaign[]>([]);
@@ -12,6 +15,9 @@ export default function PostingStudioPage() {
   const [loading, setLoading] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [health, setHealth] = useState<Record<string, IntegrationStatus> | null>(null);
+  const [retrying, setRetrying] = useState<Set<string>>(new Set());
+  const [confirming, setConfirming] = useState(false);
+  const [risk, setRisk] = useState<{ post: SocialPost; detail: string; resolve: (ok: boolean) => void } | null>(null);
 
   useEffect(() => {
     api.campaigns.list().then((res) => {
@@ -52,14 +58,29 @@ export default function PostingStudioPage() {
       .finally(() => setLoading(false));
   }, [selectedCampaign]);
 
-  const handleRetry = async (postId: string) => {
+  const handleRetry = async (post: SocialPost) => {
+    if (retrying.has(post.id)) return; // a double click must not send two requests
+    setRetrying((prev) => new Set(prev).add(post.id));
     try {
-      await api.posting.retry(postId);
-      toast.success("Post retry initiated");
-      const updated = await api.posting.getBycampaign(selectedCampaign);
-      setPosts(updated);
+      const outcome = await retryWithAcknowledgement(
+        api.posting.retry,
+        post.id,
+        (detail) => new Promise<boolean>((resolve) => setRisk({ post, detail, resolve })),
+      );
+      if (outcome === "retried") {
+        toast.success("Post retry initiated");
+        setPosts(await api.posting.getBycampaign(selectedCampaign));
+      }
     } catch (err: unknown) {
       toast.error(err instanceof Error ? err.message : "Failed to retry post");
+    } finally {
+      setRisk(null);
+      setConfirming(false);
+      setRetrying((prev) => {
+        const next = new Set(prev);
+        next.delete(post.id);
+        return next;
+      });
     }
   };
 
@@ -69,6 +90,15 @@ export default function PostingStudioPage() {
 
   return (
     <div className="space-y-8">
+      {risk && (
+        <DuplicateRiskDialog
+          platform={risk.post.platform}
+          detail={risk.detail}
+          pending={confirming}
+          onConfirm={() => { setConfirming(true); risk.resolve(true); }}
+          onCancel={() => risk.resolve(false)}
+        />
+      )}
       <div>
         <h1 className="text-2xl font-bold text-slate-900 tracking-tight flex items-center gap-3">
           <div className="w-9 h-9 rounded-xl bg-blue-50 flex items-center justify-center">
@@ -130,7 +160,7 @@ export default function PostingStudioPage() {
                           {p.is_mock && <span className="px-1.5 py-0.5 rounded text-[10px] bg-blue-50 text-blue-600 border border-blue-200 font-semibold">Mock</span>}
                         </div>
                         <p className="text-xs text-slate-500 mt-0.5">
-                          {new Date(p.created_at).toLocaleString()}
+                          {parseApiDate(p.created_at).toLocaleString()}
                         </p>
                         {p.error_message && (
                           <div className="flex gap-1.5 mt-2 bg-rose-50 text-rose-700 px-3 py-2 rounded-lg text-xs border border-rose-100">
@@ -141,7 +171,7 @@ export default function PostingStudioPage() {
                       </div>
                     </div>
                     {p.status === "failed" && (
-                      <button onClick={() => handleRetry(p.id)} className="p-2 rounded-lg bg-white border border-slate-200 hover:bg-slate-50 hover:border-slate-300 transition-colors text-slate-500 flex-shrink-0 shadow-sm">
+                      <button onClick={() => handleRetry(p)} disabled={retrying.has(p.id)} aria-label={`Retry ${p.platform} post`} className="p-2 rounded-lg disabled:opacity-50 bg-white border border-slate-200 hover:bg-slate-50 hover:border-slate-300 transition-colors text-slate-500 flex-shrink-0 shadow-sm">
                         <RefreshCw size={14} />
                       </button>
                     )}

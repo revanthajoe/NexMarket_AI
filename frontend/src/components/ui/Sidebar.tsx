@@ -15,6 +15,7 @@ import {
   Settings,
   Type,
   ChevronRight,
+  LogOut,
   Moon,
   Sun,
 } from "lucide-react";
@@ -62,6 +63,16 @@ const NAV_GROUPS = [
   }
 ];
 
+const ALL_HREFS = NAV_GROUPS.flatMap((group) => group.items.map((item) => item.href));
+
+/** Exact match, or a nested route - unless a longer nav entry matches (so /campaign/new is not also /campaign). */
+export function isActive(pathname: string, href: string): boolean {
+  if (href === "#") return false;
+  if (href === "/") return pathname === "/";
+  const matches = (h: string) => pathname === h || pathname.startsWith(h + "/");
+  return matches(href) && !ALL_HREFS.some((other) => other.length > href.length && matches(other));
+}
+
 export function Sidebar() {
   const pathname = usePathname();
   const { theme, setTheme } = useTheme();
@@ -82,6 +93,14 @@ export function Sidebar() {
     window.addEventListener("nexmarket-profile-updated", loadProfile);
     return () => window.removeEventListener("nexmarket-profile-updated", loadProfile);
   }, []);
+
+  async function logout() {
+    try {
+      await fetch("/api/auth/logout", { method: "POST" });
+    } finally {
+      window.location.assign("/login");
+    }
+  }
 
   return (
     <aside className="w-60 flex-shrink-0 flex flex-col bg-slate-900 border-r border-slate-800">
@@ -116,7 +135,7 @@ export function Sidebar() {
             </p>
             <div className="space-y-0.5">
               {group.items.map(({ href, label, icon: Icon }) => {
-                const active = href !== "#" && (href === "/" ? pathname === "/" : pathname.startsWith(href));
+                const active = isActive(pathname, href);
                 return (
                   <Link
                     key={label}
@@ -159,6 +178,13 @@ export function Sidebar() {
           </div>
           <ChevronRight size={16} className="text-slate-500 group-hover:text-slate-300 transition-colors" />
         </Link>
+        <button
+          onClick={logout}
+          className="mt-2 flex w-full items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium text-slate-400 transition-colors hover:bg-slate-800 hover:text-slate-200"
+        >
+          <LogOut size={16} className="flex-shrink-0" />
+          Sign out
+        </button>
       </div>
     </aside>
   );

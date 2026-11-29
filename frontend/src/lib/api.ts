@@ -30,11 +30,29 @@ export function invalidateCache() {
   getCache.clear();
 }
 
+/** An HTTP error from the backend, keeping the status so callers can react (e.g. 409). */
+export class ApiError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
 export function getApiOrigin(): string {
+  // Static media (/static/posters/...) is served unauthenticated by the backend
+  // directly. When the API base is the same-origin proxy (a relative path such
+  // as /api/backend), there is no backend origin to derive, so use the
+  // dedicated media origin instead.
+  const mediaOrigin = process.env.NEXT_PUBLIC_MEDIA_ORIGIN;
+  if (activeBase.startsWith("/")) {
+    return (mediaOrigin || "http://127.0.0.1:8000").replace(/\/$/, "");
+  }
   try {
     return new URL(activeBase).origin;
   } catch {
-    return "http://127.0.0.1:8000";
+    return mediaOrigin || "http://127.0.0.1:8000";
   }
 }
 
@@ -82,7 +100,6 @@ async function rawReqWithController<T>(
 ): Promise<T> {
   let res: Response | null = null;
   let fetchError: unknown = null;
-  const appApiKey = process.env.NEXT_PUBLIC_APP_API_KEY;
 
   // Fault tolerance: Automatically scan common ports if local backend shifts
   if (activeBase.match(/(localhost|127\.0\.0\.1):\d+/)) {
@@ -98,9 +115,6 @@ async function rawReqWithController<T>(
       
       // We must completely omit Content-Type for FormData so the browser sets the boundary
       const customHeaders: Record<string, string> = { ...(options.headers as Record<string, string>) };
-      if (appApiKey) {
-        customHeaders["X-App-API-Key"] = appApiKey;
-      }
       if (!isFormData) {
         customHeaders["Content-Type"] = "application/json";
       } else {
@@ -129,9 +143,6 @@ async function rawReqWithController<T>(
       const isFormData = options.body && typeof (options.body as any).append === "function";
       
       const customHeaders: Record<string, string> = { ...(options.headers as Record<string, string>) };
-      if (appApiKey) {
-        customHeaders["X-App-API-Key"] = appApiKey;
-      }
       if (!isFormData) {
         customHeaders["Content-Type"] = "application/json";
       } else {
@@ -170,15 +181,15 @@ async function rawReqWithController<T>(
             return `${field}: ${item.msg || "invalid value"}`;
           })
           .join("; ");
-        throw new Error(message || `HTTP ${res.status}`);
+        throw new ApiError(res.status, message || `HTTP ${res.status}`);
       }
       if (typeof detail === "string") {
-        throw new Error(detail);
+        throw new ApiError(res.status, detail);
       }
-      throw new Error(JSON.stringify(data) || `HTTP ${res.status}`);
+      throw new ApiError(res.status, JSON.stringify(data) || `HTTP ${res.status}`);
     }
     const err = await res.text();
-    throw new Error(err || `HTTP ${res.status}`);
+    throw new ApiError(res.status, err || `HTTP ${res.status}`);
   }
   // 204 No Content (campaign delete) carries no body — res.json() would throw
   // "Unexpected end of JSON input" on an otherwise successful request.
@@ -280,8 +291,13 @@ export const api = {
       req<SocialPost[]>(`/posting/campaign/${campaign_id}`),
     getStatus: (post_id: string) =>
       req<SocialPost>(`/posting/${post_id}`),
-    retry: (post_id: string) =>
-      req<SocialPost>(`/posting/retry/${post_id}`, { method: "POST" }),
+    // The backend answers 409 for a post whose delivery is unconfirmed (the platform may already have
+    // it); only pass acknowledgeDuplicateRisk after the user has explicitly confirmed.
+    retry: (post_id: string, acknowledgeDuplicateRisk = false) =>
+      req<SocialPost>(
+        `/posting/retry/${post_id}${acknowledgeDuplicateRisk ? "?acknowledge_duplicate_risk=true" : ""}`,
+        { method: "POST" },
+      ),
     healthCheck: () => req<Record<string, boolean>>("/posting/health/platforms"),
     integrationsStatus: () =>
       req<Record<string, IntegrationStatus>>("/posting/integrations/status"),

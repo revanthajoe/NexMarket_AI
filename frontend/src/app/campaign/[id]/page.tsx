@@ -257,20 +257,8 @@ export default function CampaignDetailPage() {
 
   useEffect(() => stopPolling, [stopPolling]);
 
-  const runPipeline = useCallback(async () => {
-    setActionLoading("Full Pipeline");
-    setPipelineStatus("generating");
-    setPipelineStep("Starting pipeline…");
-    try {
-      await api.n8n.trigger(id, PIPELINE_STEPS, true);
-    } catch (err: unknown) {
-      setActionLoading("");
-      setPipelineStatus(null);
-      setPipelineStep("");
-      toast.error(`Failed to start pipeline: ${err instanceof Error ? err.message : String(err)}`);
-      return;
-    }
-
+  /** Poll the backend until the pipeline leaves "generating". Also used to RESUME after a reload. */
+  const startPolling = useCallback(() => {
     stopPolling();
     const startedAt = Date.now();
     let stepIdx = 0;
@@ -313,6 +301,34 @@ export default function CampaignDetailPage() {
       }
     }, POLL_INTERVAL_MS);
   }, [id, load, stopPolling]);
+
+  const runPipeline = useCallback(async () => {
+    setActionLoading("Full Pipeline");
+    setPipelineStatus("generating");
+    setPipelineStep("Starting pipeline…");
+    try {
+      await api.n8n.trigger(id, PIPELINE_STEPS, true);
+    } catch (err: unknown) {
+      setActionLoading("");
+      setPipelineStatus(null);
+      setPipelineStep("");
+      toast.error(`Failed to start pipeline: ${err instanceof Error ? err.message : String(err)}`);
+      return;
+    }
+
+    startPolling();
+  }, [id, startPolling]);
+
+  // Reloading (or leaving and returning) mid-pipeline used to lose the progress UI and leave the
+  // campaign "generating" with a clickable Run Pipeline. Resume polling instead.
+  useEffect(() => {
+    if (campaign?.status === "generating" && !pollRef.current) {
+      setActionLoading("Full Pipeline");
+      setPipelineStatus("generating");
+      startPolling();
+    }
+  }, [campaign?.status, startPolling]);
+
 
   if (loading) {
     return (
@@ -977,12 +993,19 @@ function PosterTab({ posters, evaluations, selectedPosterId, onSelect, feedback,
               evaluations[selectedPosterId].overall_score >= 80 ? "text-emerald-600" :
               evaluations[selectedPosterId].overall_score >= 60 ? "text-amber-600" : "text-rose-600"
             }`}>
-              {evaluations[selectedPosterId].overall_score}<span className="text-sm text-slate-400">/100</span>
+              {evaluations[selectedPosterId].is_fallback
+                ? "Unscored"
+                : <>{evaluations[selectedPosterId].overall_score}<span className="text-sm text-slate-400">/100</span></>}
             </span>
           </div>
           <div className="text-[10px] uppercase tracking-widest text-slate-400 mb-4">
             {evaluations[selectedPosterId].source_type || "UNKNOWN"}{evaluations[selectedPosterId].is_fallback ? " · FALLBACK" : ""}
           </div>
+          {evaluations[selectedPosterId].is_fallback && (
+            <p className="text-xs text-amber-700 mb-4">
+              Vision evaluation was unavailable, so this poster has not been scored or approved. Run the evaluation again.
+            </p>
+          )}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <PosterRadarChart eval_={evaluations[selectedPosterId]} />
             <div className="space-y-2.5">

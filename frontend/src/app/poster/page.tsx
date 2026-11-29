@@ -1,5 +1,6 @@
 "use client";
 
+import { parseApiDate } from "@/lib/datetime";
 import { useEffect, useState } from "react";
 import toast from "react-hot-toast";
 import { Loader2, Image as ImageIcon, Zap, Star } from "lucide-react";
@@ -46,14 +47,14 @@ function PosterImage({
 
   return (
     <div
-      className="aspect-[3/4] bg-white overflow-hidden relative group cursor-pointer"
+      className="min-h-[180px] bg-slate-100 overflow-hidden relative group cursor-pointer flex items-center justify-center"
       onClick={onClick}
     >
       {/* eslint-disable-next-line @next/next/no-img-element */}
       <img
         src={resolvedSrc}
         alt={alt}
-        className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105"
+        className="w-full h-auto object-contain transition-transform duration-500 group-hover:scale-105"
         onError={() => setErrored(true)}
       />
       <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-transparent opacity-0
@@ -91,10 +92,27 @@ export default function PosterGalleryPage() {
   useEffect(() => {
     if (!selectedCampaign) return;
     setLoading(true);
+    let cancelled = false;
     api.posters.getByCampaign(selectedCampaign)
-      .then((items) => setPosters(items.filter((poster) => !isMockPoster(poster.provider))))
+      .then(async (items) => {
+        const real = items.filter((poster) => !isMockPoster(poster.provider));
+        if (cancelled) return;
+        setPosters(real);
+        // Scores are stored server-side; without this every reload showed "Run Vision AI
+        // Evaluation" again for posters that had already been evaluated.
+        const found = await Promise.all(
+          real.map((poster) => api.posters.getEvaluations(poster.id).then((list) => [poster.id, list] as const).catch(() => null)),
+        );
+        if (cancelled) return;
+        const stored: Record<string, PosterEvaluation> = {};
+        for (const entry of found) {
+          if (entry && entry[1].length) stored[entry[0]] = entry[1][entry[1].length - 1];
+        }
+        setEvaluations((prev) => ({ ...stored, ...prev }));
+      })
       .catch(() => toast.error("Failed to load posters"))
-      .finally(() => setLoading(false));
+      .finally(() => { if (!cancelled) setLoading(false); });
+    return () => { cancelled = true; };
   }, [selectedCampaign]);
 
   const handleGenerate = async () => {
@@ -216,7 +234,7 @@ export default function PosterGalleryPage() {
                 <div className="p-4 space-y-3">
                   <div className="flex items-center justify-between">
                     <span className="text-xs text-slate-400 font-mono">provider: {p.provider}</span>
-                    <span className="text-xs text-slate-400">{new Date(p.created_at).toLocaleDateString()}</span>
+                    <span className="text-xs text-slate-400">{parseApiDate(p.created_at).toLocaleDateString()}</span>
                   </div>
 
                   {!ev ? (
@@ -236,12 +254,17 @@ export default function PosterGalleryPage() {
                           ev.overall_score >= 80 ? "text-emerald-600" :
                           ev.overall_score >= 60 ? "text-amber-600" : "text-rose-600"
                         }`}>
-                          {ev.overall_score}/100
+                          {ev.is_fallback ? "Unscored" : `${ev.overall_score}/100`}
                         </span>
                       </div>
                       <div className="text-[10px] uppercase tracking-wide text-slate-400 mb-2">
                         {ev.source_type || "UNKNOWN"}{ev.is_fallback ? " · FALLBACK" : ""}
                       </div>
+                      {ev.is_fallback && (
+                        <p className="text-[11px] text-amber-700 mb-2">
+                          Vision evaluation was unavailable, so this poster has not been scored or approved. Run it again.
+                        </p>
+                      )}
                       <div className="h-1.5 bg-slate-200 rounded-full overflow-hidden">
                         <div
                           className={`h-full rounded-full ${
