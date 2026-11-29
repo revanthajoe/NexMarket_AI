@@ -34,12 +34,12 @@ import torch.nn as nn
 from ai.base_model import BaseModelService
 from ai.device_manager import device_manager
 from ai import memory_manager
-from ai.model_registry import get_spec
+from ai.model_registry import get_spec, local_artifact_path
 
 logger = logging.getLogger(__name__)
 
 _SPEC       = get_spec("lstm")
-_MODEL_PATH = Path(_SPEC.model_id.replace("local://", ""))
+_MODEL_PATH = local_artifact_path(_SPEC.model_id)
 _SCALER_PATH = _MODEL_PATH.with_suffix(".scaler.npz")
 
 _SEQ_LEN    = 14    # input window length (days)

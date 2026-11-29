@@ -32,10 +32,12 @@ import uuid
 from pathlib import Path
 from typing import Optional
 
+from ai.gpu_guard import GpuBusyError
 from app.core.config import settings
 from app.core.logging import get_logger
 from app.services.ai.brand_kit import get_brand_kit
 from app.services.ai.platform_formats import get_format
+from app.utils.filenames import safe_slug
 
 logger = get_logger(__name__)
 
@@ -305,7 +307,7 @@ class PosterGeneratorService:
 
     async def _generate_mock(self, product_name: str, variation: int) -> dict:
         """Return a deterministic mock poster payload without heavy model providers."""
-        slug = product_name.replace(" ", "_")[:20] or "campaign"
+        slug = safe_slug(product_name) or "campaign"
         fname = f"{slug}_mock_v{variation}_{uuid.uuid4().hex[:8]}.png"
         fpath = _UPLOAD / fname
         fpath.write_bytes(_MOCK_PNG_BYTES)
@@ -650,6 +652,8 @@ class PosterGeneratorService:
 
             return best_result
 
+        except GpuBusyError:
+            raise  # not a generation failure: surface 503 instead of wrapping it
         except Exception as exc:
             logger.error("poster_generate_local_error variation=%d: %s", variation, exc, exc_info=True)
             # A later attempt failing must not discard an earlier good poster.
@@ -681,7 +685,7 @@ class PosterGeneratorService:
         response = client.images.generate(model="dall-e-3", prompt=prompt, size="1024x1024", quality="standard", n=1)
         remote_url = response.data[0].url
 
-        slug  = product_name.replace(" ", "_")[:20]
+        slug  = safe_slug(product_name) or "campaign"
         fname = f"{slug}_v{variation}_{uuid.uuid4().hex[:8]}.png"
         fpath = _UPLOAD / fname
 

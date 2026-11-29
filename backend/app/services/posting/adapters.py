@@ -12,9 +12,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import re
 import uuid
 from abc import ABC, abstractmethod
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from app.core.logging import get_logger
@@ -25,6 +26,11 @@ logger = get_logger(__name__)
 # reports FINISHED fails with "Media ID is not available".
 IG_CONTAINER_POLL_ATTEMPTS = 15
 IG_CONTAINER_POLL_INTERVAL = 2  # seconds
+# Pause before asking Meta whether an ambiguous publish went through, so a
+# publish still in flight on their side has time to show up.
+IG_RECONCILE_SETTLE_SECONDS = 3
+# Clock skew allowed when matching a Facebook post's created_time to our attempt.
+FACEBOOK_RECONCILE_SKEW = timedelta(minutes=2)
 
 
 # ─── Base Adapter Interface ───────────────────────────────────────────────────
@@ -41,6 +47,10 @@ class PostPayload:
         self.image_url = image_url
         self.campaign_id = campaign_id
         self.platform = platform
+        # Scratch space an adapter can write progress into (e.g. an Instagram
+        # container id) so a retry of the SAME post resumes instead of starting
+        # over. Lives only for one publish() call.
+        self.state: dict = {}
 
 
 class PostResult:
@@ -52,14 +62,83 @@ class PostResult:
         error: Optional[str] = None,
         raw_response: Optional[dict] = None,
         is_mock: bool = False,
+        ambiguous: bool = False,
     ):
         self.success = success
+        # True when the request may already have been accepted by the platform
+        # even though we did not get a clean answer (timeout while reading the
+        # response, 5xx, ...). An ambiguous failure must never be blindly retried.
+        self.ambiguous = ambiguous
         self.platform_post_id = platform_post_id
         self.platform_url = platform_url
         self.error = error
         self.raw_response = raw_response or {}
         self.is_mock = is_mock
         self.posted_at = datetime.utcnow() if success else None
+
+
+class Reconciliation:
+    """Answer to "did the platform actually publish this?" after an ambiguous failure."""
+
+    PUBLISHED = "published"
+    NOT_PUBLISHED = "not_published"
+    UNKNOWN = "unknown"
+
+    def __init__(
+        self,
+        outcome: str,
+        platform_post_id: Optional[str] = None,
+        platform_url: Optional[str] = None,
+        raw_response: Optional[dict] = None,
+        detail: str = "",
+    ):
+        self.outcome = outcome
+        self.platform_post_id = platform_post_id
+        self.platform_url = platform_url
+        self.raw_response = raw_response or {}
+        self.detail = detail
+
+    @classmethod
+    def published(cls, platform_post_id=None, platform_url=None, raw_response=None, detail=""):
+        return cls(cls.PUBLISHED, platform_post_id, platform_url, raw_response, detail)
+
+    @classmethod
+    def not_published(cls, detail=""):
+        return cls(cls.NOT_PUBLISHED, detail=detail)
+
+    @classmethod
+    def unknown(cls, detail="this platform offers no way to look up a sent post"):
+        return cls(cls.UNKNOWN, detail=detail)
+
+
+def _not_sent_exceptions() -> tuple:
+    """Errors raised before any request bytes could have reached the platform."""
+    import httpx
+
+    return (
+        httpx.ConnectError,
+        httpx.ConnectTimeout,
+        httpx.PoolTimeout,
+        httpx.InvalidURL,
+        FileNotFoundError,
+        PermissionError,
+    )
+
+
+def _parse_graph_time(value: Optional[str]) -> Optional[datetime]:
+    """Graph API timestamps ("2026-11-29T10:00:00+0000") as naive UTC, or None."""
+    if not value:
+        return None
+    try:
+        parsed = datetime.strptime(value, "%Y-%m-%dT%H:%M:%S%z")
+    except ValueError:
+        return None
+    return parsed.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def is_ambiguous_status(status_code: int) -> bool:
+    """5xx / 408: the platform may have processed the request before failing."""
+    return status_code >= 500 or status_code == 408
 
 
 class PostMetrics:
@@ -130,6 +209,24 @@ class SocialPlatformAdapter(ABC):
         """Returns True if credentials are valid."""
         ...
 
+    def exception_is_ambiguous(self, exc: BaseException, state: dict) -> bool:
+        """Could the platform have accepted the request that raised `exc`?
+
+        Only errors that happen before the request is sent are definitely safe;
+        anything else (read timeout, protocol error, a parsing error on a 200)
+        is treated as ambiguous. Adapters with multi-step flows override this.
+        """
+        return not isinstance(exc, _not_sent_exceptions())
+
+    async def reconcile(self, payload: PostPayload, since: datetime) -> Reconciliation:
+        """Check the platform for a post whose outcome is ambiguous.
+
+        Default: UNKNOWN. Telegram's Bot API and WhatsApp's Cloud API offer no
+        lookup for sent messages, so those outcomes can only be confirmed by a
+        person. No platform adapter here claims exactly-once publishing.
+        """
+        return Reconciliation.unknown()
+
 
 def _resolve_local_media(image_url: Optional[str]):
     """
@@ -149,6 +246,8 @@ def _resolve_local_media(image_url: Optional[str]):
         from app.core.config import settings
 
         filename = image_url.split("/")[-1].split("?")[0]
+        if not filename or filename in {".", ".."} or "\\" in filename:
+            return None
         configured_dir = Path(settings.POSTER_UPLOAD_DIR)
         candidates = [configured_dir / filename]
         if not configured_dir.is_absolute():
@@ -168,6 +267,20 @@ def _is_local_media_url(image_url: Optional[str]) -> bool:
     return image_url.startswith(settings.STATIC_BASE_URL) or image_url.startswith("/static/")
 
 
+def redact_credentials(text: str, *secrets: str) -> str:
+    """Strip access tokens from error text before it is logged, persisted or returned.
+
+    Meta sends access_token as a URL query param, so httpx exception strings and
+    platform error bodies can contain the live token.
+    """
+    text = re.sub(r"(access_token=)[^&\s\"']+", r"\1<redacted>", text)
+    text = re.sub(r"(bot\d+:)[A-Za-z0-9_-]+", r"\1<redacted>", text)
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, "<redacted>")
+    return text
+
+
 def _api_error(resp) -> str:
     """Human-readable message from a platform error response.
 
@@ -182,8 +295,8 @@ def _api_error(resp) -> str:
     if isinstance(body, dict) and "error" in body:
         err = body["error"]
         if isinstance(err, dict):
-            return f"{resp.status_code}: {err.get('message', err)}"
-    return f"{resp.status_code}: {body}"
+            return redact_credentials(f"{resp.status_code}: {err.get('message', err)}")
+    return redact_credentials(f"{resp.status_code}: {body}")
 
 
 # ─── Mock Adapter (Demo / Fallback) ──────────────────────────────────────────
@@ -247,19 +360,26 @@ class InstagramAdapter(SocialPlatformAdapter):
         if not payload.image_url:
             return PostResult(success=False, error="Instagram requires an image_url")
 
+        state = payload.state
         async with httpx.AsyncClient(timeout=30) as client:
-            # Step 1: create media container
-            r1 = await client.post(
-                f"{self._base}/{self.ig_user_id}/media",
-                params={
-                    "image_url": payload.image_url,
-                    "caption": payload.text,
-                    "access_token": self.access_token,
-                },
-            )
-            if r1.status_code >= 400:
-                return PostResult(success=False, error=f"container: {_api_error(r1)}")
-            container_id = r1.json()["id"]
+            # Step 1: create media container. A container that was already made
+            # for this post (a previous attempt) is reused, so retries never
+            # pile up new containers and publish exactly the container we checked.
+            container_id = state.get("container_id")
+            if not container_id:
+                r1 = await client.post(
+                    f"{self._base}/{self.ig_user_id}/media",
+                    params={
+                        "image_url": payload.image_url,
+                        "caption": payload.text,
+                        "access_token": self.access_token,
+                    },
+                )
+                if r1.status_code >= 400:
+                    # Nothing can have been published yet: always safe to retry.
+                    return PostResult(success=False, error=f"container: {_api_error(r1)}")
+                container_id = r1.json()["id"]
+                state["container_id"] = container_id
 
             # Step 2: wait for Meta to finish ingesting the image
             ready = await self._await_container(client, container_id)
@@ -270,7 +390,9 @@ class InstagramAdapter(SocialPlatformAdapter):
                           f"{IG_CONTAINER_POLL_ATTEMPTS * IG_CONTAINER_POLL_INTERVAL}s",
                 )
 
-            # Step 3: publish container
+            # Step 3: publish container. From the moment this request is sent, a
+            # failure to read the answer is ambiguous (see exception_is_ambiguous).
+            state["stage"] = "publishing"
             r2 = await client.post(
                 f"{self._base}/{self.ig_user_id}/media_publish",
                 params={
@@ -279,17 +401,30 @@ class InstagramAdapter(SocialPlatformAdapter):
                 },
             )
             if r2.status_code >= 400:
-                return PostResult(success=False, error=f"publish: {_api_error(r2)}")
+                return PostResult(
+                    success=False,
+                    error=f"publish: {_api_error(r2)}",
+                    ambiguous=is_ambiguous_status(r2.status_code),
+                )
             post_id = r2.json()["id"]
+            state["stage"] = "published"
 
             # The shortcode (not the media id) is what appears in a public URL.
+            # Cosmetic and optional: a failure here must NEVER turn a successful
+            # publish into a failure (that used to trigger a duplicate post).
             permalink = None
-            r3 = await client.get(
-                f"{self._base}/{post_id}",
-                params={"fields": "permalink", "access_token": self.access_token},
-            )
-            if r3.status_code < 400:
-                permalink = r3.json().get("permalink")
+            try:
+                r3 = await client.get(
+                    f"{self._base}/{post_id}",
+                    params={"fields": "permalink", "access_token": self.access_token},
+                )
+                if r3.status_code < 400:
+                    permalink = r3.json().get("permalink")
+            except Exception as exc:
+                logger.warning(
+                    "instagram_permalink_lookup_failed",
+                    error=redact_credentials(str(exc), self.access_token),
+                )
 
         return PostResult(
             success=True,
@@ -297,6 +432,65 @@ class InstagramAdapter(SocialPlatformAdapter):
             platform_url=permalink or f"https://www.instagram.com/p/{post_id}/",
             raw_response={"id": post_id, "container_id": container_id},
         )
+
+    def exception_is_ambiguous(self, exc: BaseException, state: dict) -> bool:
+        # Before media_publish is sent nothing can have been published.
+        if state.get("stage") != "publishing":
+            return False
+        return super().exception_is_ambiguous(exc, state)
+
+    async def reconcile(self, payload: PostPayload, since: datetime) -> Reconciliation:
+        """Ask Meta whether the container we tried to publish is now PUBLISHED."""
+        import httpx
+
+        state = payload.state
+        container_id = state.get("container_id")
+        if not container_id:
+            return Reconciliation.not_published("no container was created")
+        await asyncio.sleep(IG_RECONCILE_SETTLE_SECONDS)
+        try:
+            async with httpx.AsyncClient(timeout=20) as client:
+                r = await client.get(
+                    f"{self._base}/{container_id}",
+                    params={"fields": "status_code", "access_token": self.access_token},
+                )
+                if r.status_code >= 400:
+                    return Reconciliation.unknown(f"container status lookup failed: {_api_error(r)}")
+                status = r.json().get("status_code")
+
+                if status == "PUBLISHED":
+                    media_id, permalink = container_id, None
+                    try:
+                        m = await client.get(
+                            f"{self._base}/{self.ig_user_id}/media",
+                            params={
+                                "fields": "id,caption,permalink",
+                                "limit": 10,
+                                "access_token": self.access_token,
+                            },
+                        )
+                        if m.status_code < 400:
+                            for item in m.json().get("data", []):
+                                if (item.get("caption") or "").strip() == payload.text.strip():
+                                    media_id, permalink = item["id"], item.get("permalink")
+                                    break
+                    except Exception:
+                        pass  # the container id still proves it was published
+                    return Reconciliation.published(
+                        platform_post_id=media_id,
+                        platform_url=permalink or f"https://www.instagram.com/p/{media_id}/",
+                        raw_response={"id": media_id, "container_id": container_id, "reconciled": True},
+                    )
+                if status in ("ERROR", "EXPIRED"):
+                    state.pop("container_id", None)  # unusable: next attempt makes a new one
+                    return Reconciliation.not_published(f"container status {status}")
+                if status in ("FINISHED", "IN_PROGRESS"):
+                    return Reconciliation.not_published(f"container status {status}")
+                return Reconciliation.unknown(f"unexpected container status {status!r}")
+        except Exception as exc:
+            return Reconciliation.unknown(
+                f"container status lookup failed: {redact_credentials(str(exc), self.access_token)}"
+            )
 
     async def _await_container(self, client, container_id: str) -> bool:
         for _ in range(IG_CONTAINER_POLL_ATTEMPTS):
@@ -334,7 +528,7 @@ class InstagramAdapter(SocialPlatformAdapter):
                     },
                 )
         except Exception as exc:
-            return PostMetrics(error=str(exc))
+            return PostMetrics(error=redact_credentials(str(exc), self.access_token))
 
         if counts.status_code >= 400:
             return PostMetrics(error=_api_error(counts))
@@ -399,7 +593,11 @@ class FacebookAdapter(SocialPlatformAdapter):
                 )
 
             if r.status_code >= 400:
-                return PostResult(success=False, error=_api_error(r))
+                return PostResult(
+                    success=False,
+                    error=_api_error(r),
+                    ambiguous=is_ambiguous_status(r.status_code),
+                )
             body = r.json()
 
         # /photos returns {id, post_id}; /feed returns {id}.
@@ -410,6 +608,44 @@ class FacebookAdapter(SocialPlatformAdapter):
             platform_url=f"https://www.facebook.com/{post_id}",
             raw_response=body,
         )
+
+    async def reconcile(self, payload: PostPayload, since: datetime) -> Reconciliation:
+        """Best effort: look for a recent page post with the same text.
+
+        Finding it proves the post exists. NOT finding it proves nothing (the
+        feed can lag), so that case stays UNKNOWN rather than "safe to retry".
+        """
+        import httpx
+
+        try:
+            async with httpx.AsyncClient(timeout=20) as client:
+                r = await client.get(
+                    f"{self._base}/{self.page_id}/posts",
+                    params={
+                        "fields": "id,message,created_time",
+                        "limit": 10,
+                        "access_token": self.access_token,
+                    },
+                )
+            if r.status_code >= 400:
+                return Reconciliation.unknown(f"page post lookup failed: {_api_error(r)}")
+            wanted = payload.text.strip()
+            for item in r.json().get("data", []):
+                created = _parse_graph_time(item.get("created_time"))
+                if (item.get("message") or "").strip() == wanted and (
+                    created is None or created >= since - FACEBOOK_RECONCILE_SKEW
+                ):
+                    post_id = item["id"]
+                    return Reconciliation.published(
+                        platform_post_id=post_id,
+                        platform_url=f"https://www.facebook.com/{post_id}",
+                        raw_response={"id": post_id, "reconciled": True},
+                    )
+            return Reconciliation.unknown("no matching page post found, but absence cannot be proven")
+        except Exception as exc:
+            return Reconciliation.unknown(
+                f"page post lookup failed: {redact_credentials(str(exc), self.access_token)}"
+            )
 
     async def fetch_metrics(self, platform_post_id: str) -> PostMetrics:
         import httpx
@@ -431,7 +667,7 @@ class FacebookAdapter(SocialPlatformAdapter):
                     },
                 )
         except Exception as exc:
-            return PostMetrics(error=str(exc))
+            return PostMetrics(error=redact_credentials(str(exc), self.access_token))
 
         if counts.status_code >= 400:
             return PostMetrics(error=_api_error(counts))
@@ -532,7 +768,11 @@ class TelegramAdapter(SocialPlatformAdapter):
                 )
 
             if r.status_code >= 400:
-                return PostResult(success=False, error=_telegram_error(r))
+                return PostResult(
+                    success=False,
+                    error=_telegram_error(r),
+                    ambiguous=is_ambiguous_status(r.status_code),
+                )
 
             body = r.json()
 
@@ -742,7 +982,11 @@ class WhatsAppAdapter(SocialPlatformAdapter):
                 json=body,
             )
             if r.status_code >= 400:
-                return PostResult(success=False, error=_api_error(r))
+                return PostResult(
+                    success=False,
+                    error=_api_error(r),
+                    ambiguous=is_ambiguous_status(r.status_code),
+                )
             data = r.json()
 
         messages = data.get("messages") or []

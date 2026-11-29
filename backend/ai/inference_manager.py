@@ -20,6 +20,7 @@ import asyncio
 import logging
 from typing import List, Optional
 
+from ai.gpu_guard import gpu_guard
 from ai.model_manager import model_manager
 from ai.optimization.bandit_service import bandit_service
 
@@ -48,7 +49,7 @@ class InferenceManager:
         model_version_id: Optional[str] = None,
     ) -> dict:
         """Generate one marketing poster image with SDXL."""
-        async with model_manager.session(
+        async with gpu_guard.slot("sdxl"), model_manager.session(
             "sdxl",
             runtime_config={"lora_path": lora_path, "model_version_id": model_version_id},
         ) as svc:
@@ -68,7 +69,7 @@ class InferenceManager:
         user_prompt: str,
     ) -> dict:
         """Evaluate a poster image using Qwen2.5-VL-3B-Instruct."""
-        async with model_manager.session("qwen_vl") as svc:
+        async with gpu_guard.slot("qwen_vl"), model_manager.session("qwen_vl") as svc:
             loop = asyncio.get_event_loop()
             return await loop.run_in_executor(
                 None, lambda: svc.evaluate(image_url, system_prompt, user_prompt)
@@ -85,7 +86,7 @@ class InferenceManager:
         temperature: float = 0.7,
     ) -> dict:
         """Generate platform-specific ad copy with Qwen2.5-3B-Instruct."""
-        async with model_manager.session("qwen_llm") as svc:
+        async with gpu_guard.slot("qwen_llm"), model_manager.session("qwen_llm") as svc:
             loop = asyncio.get_event_loop()
             return await loop.run_in_executor(
                 None, lambda: svc.generate_json(system_prompt, user_prompt, temperature)
@@ -98,7 +99,7 @@ class InferenceManager:
         temperature: float = 0.7,
     ) -> dict:
         """Generate structured visual spec with Qwen2.5-3B-Instruct."""
-        async with model_manager.session("qwen_llm") as svc:
+        async with gpu_guard.slot("qwen_llm"), model_manager.session("qwen_llm") as svc:
             loop = asyncio.get_event_loop()
             return await loop.run_in_executor(
                 None, lambda: svc.generate_json(system_prompt, user_prompt, temperature)

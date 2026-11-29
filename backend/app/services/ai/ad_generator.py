@@ -15,6 +15,7 @@ import json
 import logging
 from typing import Optional
 
+from ai.gpu_guard import GpuBusyError
 from app.core.config import settings
 from app.core.logging import get_logger
 from app.prompts.templates import AD_COPY_SYSTEM_PROMPT, build_ad_copy_prompt
@@ -97,6 +98,8 @@ class AdCopyGeneratorService:
                     "the model returned no usable JSON object",
                     attempt, settings.AI_TEXT_PROVIDER, language, platforms,
                 )
+        except GpuBusyError:
+            raise  # busy is not a failed generation; never pass off placeholder copy
         except Exception as exc:
             logger.warning("adcopy_fallback error=%s", exc, exc_info=True)
 

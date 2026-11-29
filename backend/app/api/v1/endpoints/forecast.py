@@ -6,7 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db
-from app.core.security import require_app_api_key
+from app.core.security import require_app_api_key, require_app_or_n8n_access
 from app.models.models import AnalyticsEvent, Campaign, EngagementForecast
 from app.schemas.schemas import ForecastRead, ForecastRequest
 from app.services.ai.lstm_forecast import lstm_forecast_service
@@ -81,7 +81,7 @@ async def create_forecast(
     return record
 
 
-@router.get("/campaign/{campaign_id}")
+@router.get("/campaign/{campaign_id}", dependencies=[Depends(require_app_or_n8n_access)])
 async def get_forecasts(campaign_id: str, db: AsyncSession = Depends(get_db)):
     result = await db.execute(
         select(EngagementForecast)

@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db
-from app.core.security import require_app_api_key
+from app.core.security import require_app_api_key, require_app_or_n8n_access
 from app.models.models import Campaign, LeadScore
 from app.schemas.schemas import LeadScoreRead, LeadScoreRequest
 from app.services.ai.lead_prediction import lead_prediction_service
@@ -52,7 +52,7 @@ async def predict_lead(
     return result
 
 
-@router.get("/campaign/{campaign_id}")
+@router.get("/campaign/{campaign_id}", dependencies=[Depends(require_app_or_n8n_access)])
 async def get_campaign_leads(campaign_id: str, db: AsyncSession = Depends(get_db)):
     from sqlalchemy import select
     result = await db.execute(

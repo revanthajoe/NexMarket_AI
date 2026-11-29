@@ -33,8 +33,10 @@ from contextlib import asynccontextmanager
 from typing import AsyncIterator, Dict, Optional, Type
 
 from ai.base_model import BaseModelService
+from ai.device_manager import device_manager
 from ai.model_registry import REGISTRY, ModelSpec, get_spec
 from ai import memory_manager
+from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 
@@ -202,6 +204,13 @@ class ModelManager:
 
     async def _load(self, model_key: str, service: BaseModelService) -> None:
         """Run load() in a thread-pool executor so it doesn't block the event loop."""
+        spec = get_spec(model_key)
+        if device_manager.info.has_cuda and spec.model_type != "xgboost":
+            if memory_manager.vram_budget_gb() <= 0:
+                raise RuntimeError(
+                    f"Insufficient free VRAM to load model '{model_key}': "
+                    f"reserve is {settings.AI_VRAM_RESERVE_GB:.2f} GiB"
+                )
         loop = asyncio.get_event_loop()
         logger.info("model_manager loading=%s", model_key)
         await loop.run_in_executor(None, service.load)

@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import Integer, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.security import require_app_or_n8n_access
 from app.db.session import get_db
 from app.models.models import (
     AdCopy,
@@ -24,7 +25,11 @@ from app.models.models import (
 )
 from app.schemas.schemas import DashboardSummary
 
-router = APIRouter(prefix="/analytics", tags=["Analytics"])
+router = APIRouter(
+    prefix="/analytics",
+    tags=["Analytics"],
+    dependencies=[Depends(require_app_or_n8n_access)],
+)
 
 
 def _aggregate_source_type(is_mock: bool, has_simulated: bool, has_unknown: bool) -> str:

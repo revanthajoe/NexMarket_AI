@@ -8,7 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db
-from app.core.security import require_app_api_key
+from app.core.security import require_app_api_key, require_app_or_n8n_access
 from app.models.models import Campaign
 from app.schemas.schemas import CampaignCreate, CampaignRead, CampaignSummary
 
@@ -28,7 +28,7 @@ async def create_campaign(
     return campaign
 
 
-@router.get("/", response_model=List[CampaignSummary])
+@router.get("/", response_model=List[CampaignSummary], dependencies=[Depends(require_app_or_n8n_access)])
 async def list_campaigns(db: AsyncSession = Depends(get_db)):
     result = await db.execute(
         select(Campaign).order_by(Campaign.created_at.desc()).limit(100)
@@ -36,7 +36,7 @@ async def list_campaigns(db: AsyncSession = Depends(get_db)):
     return result.scalars().all()
 
 
-@router.get("/{campaign_id}", response_model=CampaignRead)
+@router.get("/{campaign_id}", response_model=CampaignRead, dependencies=[Depends(require_app_or_n8n_access)])
 async def get_campaign(campaign_id: str, db: AsyncSession = Depends(get_db)):
     campaign = await db.get(Campaign, campaign_id)
     if not campaign:

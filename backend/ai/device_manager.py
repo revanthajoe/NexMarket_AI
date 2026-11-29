@@ -12,12 +12,45 @@ Supports:
 from __future__ import annotations
 
 import logging
+import subprocess
 from dataclasses import dataclass, field
 from typing import Optional
 
 import torch
 
 logger = logging.getLogger(__name__)
+
+_GIB = 1024 ** 3
+_MIB = 1024 ** 2
+
+
+def _cuda_memory_bytes(device_index: int = 0) -> tuple[int, int]:
+    """Return driver-reported (total, free) memory, with a CUDA runtime fallback."""
+    try:
+        result = subprocess.run(
+            [
+                "nvidia-smi",
+                f"--id={device_index}",
+                "--query-gpu=memory.total,memory.free",
+                "--format=csv,noheader,nounits",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        total_mib, free_mib = (
+            int(value.strip()) for value in result.stdout.strip().split(",", maxsplit=1)
+        )
+        return total_mib * _MIB, free_mib * _MIB
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        logger.warning(
+            "nvidia_smi_memory_query_failed device=%d; using CUDA runtime: %s",
+            device_index,
+            exc,
+        )
+        free_bytes, total_bytes = torch.cuda.mem_get_info(device_index)
+        return total_bytes, free_bytes
 
 
 @dataclass
@@ -76,9 +109,9 @@ class DeviceManager:
         """Return (total_gb, free_gb) — refreshed from driver."""
         if not self._info.has_cuda:
             return 0.0, 0.0
-        props = torch.cuda.get_device_properties(0)
-        total = props.total_memory / 1024 ** 3
-        free  = (props.total_memory - torch.cuda.memory_allocated(0)) / 1024 ** 3
+        total_bytes, free_bytes = _cuda_memory_bytes()
+        total = total_bytes / _GIB
+        free = free_bytes / _GIB
         self._info.vram_total_gb = total
         self._info.vram_free_gb  = free
         return total, free
@@ -101,8 +134,9 @@ class DeviceManager:
             device       = "cuda"
             props        = torch.cuda.get_device_properties(0)
             cuda_name    = torch.cuda.get_device_name(0)
-            vram_total   = props.total_memory / 1024 ** 3
-            vram_free    = vram_total  # assume free at startup
+            vram_total_bytes, vram_free_bytes = _cuda_memory_bytes()
+            vram_total   = vram_total_bytes / _GIB
+            vram_free    = vram_free_bytes / _GIB
             cuda_major   = props.major
             fp16_ok      = cuda_major >= 7       # Volta+
             bit4_ok      = fp16_ok               # bitsandbytes needs fp16-capable GPU

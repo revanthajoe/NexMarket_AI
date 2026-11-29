@@ -5,10 +5,10 @@ scheduling, and DB persistence.
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -30,9 +30,11 @@ from app.services.posting.adapters import (
     PostMetrics,
     PostPayload,
     PostResult,
+    Reconciliation,
     SocialPlatformAdapter,
     TelegramAdapter,
     WhatsAppAdapter,
+    redact_credentials,
 )
 
 logger = get_logger(__name__)
@@ -114,6 +116,25 @@ async def resolve_post_image(db: AsyncSession, poster_id: Optional[str] = None) 
     return None
 
 
+# ── Ambiguous delivery ────────────────────────────────────────────────────────
+# After an ambiguous failure (e.g. a timeout while reading the platform's answer)
+# the platform may already have published the post. We reconcile where the
+# platform offers a lookup; otherwise we STOP retrying and record the post as
+# "unconfirmed" so nothing re-sends it without a person acknowledging the risk.
+# No platform here guarantees exactly-once publishing, and this code does not
+# claim it: Telegram, WhatsApp and Facebook have no idempotency key, and Meta's
+# docs do not say what a repeated media_publish on one container does.
+DELIVERY_UNCONFIRMED = "unconfirmed"
+UNCONFIRMED_NOTE = (
+    "Delivery unconfirmed: the platform may already have published this post. "
+    "Check the platform before retrying; a retry can create a duplicate."
+)
+
+
+def is_delivery_unconfirmed(post: SocialPost) -> bool:
+    return (post.response_payload or {}).get("delivery") == DELIVERY_UNCONFIRMED
+
+
 class SocialPostingService:
     """
     Manages the full lifecycle of a social post:
@@ -144,6 +165,43 @@ class SocialPostingService:
             logger.warning("unconfigured_live_posts_failed", count=len(rows), platforms=sorted(unavailable))
         return len(rows)
 
+    async def fail_interrupted_posts(
+        self, db: AsyncSession, stale_after_seconds: int = 600
+    ) -> int:
+        """Fail rows left in "posting" by a crash or restart.
+
+        Without this, such rows stay "posting" forever: retry only accepts
+        failed/pending and the idempotency lookup keeps returning the stuck row.
+        Marking them failed makes them retryable. A post that reached the
+        platform just before the crash may be re-sent if the user retries it.
+
+        Only rows untouched for `stale_after_seconds` are failed. The API and the
+        background worker are separate processes, so one restarting must not
+        fail a post the other is publishing right now (a publish, including its
+        retries and backoff, finishes well inside the default 10 minutes). The
+        cutoff is computed in SQL so it uses the database clock that stamped
+        `updated_at`, whatever the server time zone.
+        """
+        if db.get_bind().dialect.name == "sqlite":
+            cutoff = func.datetime("now", f"-{int(stale_after_seconds)} seconds")
+        else:
+            cutoff = func.now() - timedelta(seconds=stale_after_seconds)
+        rows = (await db.execute(
+            select(SocialPost)
+            .where(SocialPost.status == "posting")
+            .where(SocialPost.updated_at < cutoff)
+        )).scalars().all()
+        for row in rows:
+            row.status = "failed"
+            # The interrupted attempt may have reached the platform.
+            row.error_message = f"Interrupted by a server restart. {UNCONFIRMED_NOTE}"
+            row.response_payload = {"delivery": DELIVERY_UNCONFIRMED, "reason": "interrupted_on_restart"}
+            await self._log(db, row.id, "interrupted_on_restart", {"platform": row.platform})
+        if rows:
+            await db.commit()
+            logger.warning("interrupted_posts_failed", count=len(rows))
+        return len(rows)
+
     async def publish(
         self,
         db: AsyncSession,
@@ -165,38 +223,84 @@ class SocialPostingService:
 
         while attempt <= MAX_RETRIES:
             attempt += 1
+            attempt_started = datetime.utcnow()
             await self._log(db, social_post.id, "attempt_start", {"attempt": attempt})
             social_post.status = "posting"
-            await db.flush()
+            # Heartbeat: stamp updated_at with the DB clock and COMMIT it so other
+            # processes can see this post is alive. Re-assigning an unchanged
+            # status emits no UPDATE, so without this updated_at stayed at claim
+            # time and fail_interrupted_posts could fail a publish that was still
+            # retrying (one attempt is well under its stale window).
+            await db.execute(
+                update(SocialPost)
+                .where(SocialPost.id == social_post.id)
+                .values(status="posting", updated_at=func.now())
+            )
+            await db.commit()
 
             try:
                 result: PostResult = await adapter.post(payload)
             except Exception as exc:
-                result = PostResult(success=False, error=str(exc))
+                result = PostResult(
+                    success=False,
+                    error=redact_credentials(str(exc)),
+                    ambiguous=adapter.exception_is_ambiguous(exc, payload.state),
+                )
 
             if result.success:
-                social_post.status = "posted"
-                social_post.platform_post_id = result.platform_post_id
-                social_post.platform_url = result.platform_url
-                social_post.posted_at = result.posted_at or datetime.utcnow()
-                social_post.is_mock = result.is_mock
-                social_post.source_type = "SIMULATED" if result.is_mock else "ACTUAL"
-                social_post.source_system = social_post.platform.upper()
-                social_post.response_payload = result.raw_response
-                social_post.retry_count = attempt - 1
-                await self._log(db, social_post.id, "posted", {"post_id": result.platform_post_id})
-                logger.info(
-                    "social_post_published",
-                    platform=social_post.platform,
-                    post_id=result.platform_post_id,
-                    is_mock=result.is_mock,
-                )
+                await self._record_success(db, social_post, result, attempt)
                 return social_post
 
-            last_error = result.error
+            last_error = redact_credentials(result.error) if result.error else None
             social_post.error_message = last_error
-            await self._log(db, social_post.id, "attempt_failed", {"error": last_error, "attempt": attempt})
-            logger.warning("social_post_attempt_failed", attempt=attempt, error=last_error)
+            await self._log(
+                db, social_post.id, "attempt_failed",
+                {"error": last_error, "attempt": attempt, "ambiguous": result.ambiguous},
+            )
+            logger.warning(
+                "social_post_attempt_failed",
+                attempt=attempt, error=last_error, ambiguous=result.ambiguous,
+            )
+
+            if result.ambiguous:
+                reconciliation = await self._reconcile(adapter, payload, attempt_started)
+                await self._log(
+                    db, social_post.id, "reconcile",
+                    {"outcome": reconciliation.outcome, "detail": reconciliation.detail},
+                )
+                if reconciliation.outcome == Reconciliation.PUBLISHED:
+                    await self._record_success(
+                        db, social_post,
+                        PostResult(
+                            success=True,
+                            platform_post_id=reconciliation.platform_post_id,
+                            platform_url=reconciliation.platform_url,
+                            raw_response=reconciliation.raw_response,
+                        ),
+                        attempt, reconciled=True,
+                    )
+                    return social_post
+                if reconciliation.outcome == Reconciliation.UNKNOWN:
+                    # Cannot prove it was NOT published, so never retry on our own.
+                    social_post.status = "failed"
+                    social_post.retry_count = attempt - 1
+                    social_post.error_message = f"{UNCONFIRMED_NOTE} Last error: {last_error}"
+                    social_post.response_payload = {
+                        "delivery": DELIVERY_UNCONFIRMED,
+                        "attempt": attempt,
+                        "reconcile": reconciliation.detail,
+                    }
+                    await self._log(
+                        db, social_post.id, "delivery_unconfirmed",
+                        {"attempt": attempt, "detail": reconciliation.detail},
+                    )
+                    logger.error(
+                        "social_post_delivery_unconfirmed",
+                        platform=social_post.platform, attempt=attempt,
+                    )
+                    return social_post
+                # NOT_PUBLISHED: the platform confirmed nothing went out; fall
+                # through to the normal backoff and retry.
 
             if attempt <= MAX_RETRIES:
                 wait = BACKOFF_BASE ** attempt
@@ -208,6 +312,46 @@ class SocialPostingService:
         await self._log(db, social_post.id, "failed", {"final_error": last_error})
         logger.error("social_post_failed", platform=social_post.platform, error=last_error)
         return social_post
+
+    async def _reconcile(
+        self, adapter: SocialPlatformAdapter, payload: PostPayload, since: datetime
+    ) -> Reconciliation:
+        """Never let a failing lookup raise: an unanswered question is UNKNOWN."""
+        try:
+            return await adapter.reconcile(payload, since)
+        except Exception as exc:
+            return Reconciliation.unknown(
+                f"reconciliation failed: {redact_credentials(str(exc))}"
+            )
+
+    async def _record_success(
+        self,
+        db: AsyncSession,
+        social_post: SocialPost,
+        result: PostResult,
+        attempt: int,
+        reconciled: bool = False,
+    ) -> None:
+        social_post.status = "posted"
+        social_post.platform_post_id = result.platform_post_id
+        social_post.platform_url = result.platform_url
+        social_post.posted_at = result.posted_at or datetime.utcnow()
+        social_post.is_mock = result.is_mock
+        social_post.source_type = "SIMULATED" if result.is_mock else "ACTUAL"
+        social_post.source_system = social_post.platform.upper()
+        social_post.response_payload = result.raw_response
+        social_post.retry_count = attempt - 1
+        await self._log(
+            db, social_post.id, "posted",
+            {"post_id": result.platform_post_id, "reconciled": reconciled},
+        )
+        logger.info(
+            "social_post_published",
+            platform=social_post.platform,
+            post_id=result.platform_post_id,
+            is_mock=result.is_mock,
+            reconciled=reconciled,
+        )
 
     async def create_posts_for_platforms(
         self,
@@ -321,25 +465,51 @@ class SocialPostingService:
         Returns the number of posts attempted.
         """
         now = now or datetime.utcnow()
-        due = (
+        due_ids = (
             await db.execute(
-                select(SocialPost)
+                select(SocialPost.id)
                 .where(SocialPost.status == "scheduled")
                 .where(SocialPost.scheduled_at.isnot(None))
                 .where(SocialPost.scheduled_at <= now)
                 .order_by(SocialPost.scheduled_at.asc())
             )
         ).scalars().all()
+        await db.rollback()  # end the read transaction before claiming rows
 
-        for sp in due:
-            text = await resolve_post_text(db, sp.campaign_id, sp.ad_copy_id)
-            image_url = await resolve_post_image(db, sp.poster_id)
-            await self.publish(db, sp, text, image_url)
-
-        if due:
+        claimed = 0
+        for post_id in due_ids:
+            # Atomic claim: only one caller (worker loop, n8n /scheduled/run, or
+            # another process) can flip scheduled -> posting for a given row, so
+            # a due post is never published twice.
+            claim = await db.execute(
+                update(SocialPost)
+                .where(SocialPost.id == post_id)
+                .where(SocialPost.status == "scheduled")
+                .values(status="posting")
+            )
             await db.commit()
-            logger.info("scheduled_posts_published", count=len(due))
-        return len(due)
+            if claim.rowcount != 1:
+                continue
+            claimed += 1
+            try:
+                sp = await db.get(SocialPost, post_id, populate_existing=True)
+                text = await resolve_post_text(db, sp.campaign_id, sp.ad_copy_id)
+                image_url = await resolve_post_image(db, sp.poster_id)
+                await self.publish(db, sp, text, image_url)
+                await db.commit()
+            except Exception as exc:
+                await db.rollback()
+                error = redact_credentials(str(exc))
+                logger.error("scheduled_post_failed", post_id=post_id, error=error)
+                sp = await db.get(SocialPost, post_id, populate_existing=True)
+                if sp is not None and sp.status != "posted":
+                    sp.status = "failed"
+                    sp.error_message = error
+                    await db.commit()
+
+        if claimed:
+            logger.info("scheduled_posts_published", count=claimed)
+        return claimed
 
     async def sync_metrics(self, db: AsyncSession, social_post: SocialPost) -> Optional[PostMetrics]:
         """Pull engagement for one published post and record it as an AnalyticsEvent.
@@ -371,13 +541,17 @@ class SocialPostingService:
             await self._log(db, social_post.id, "metrics_failed", {"error": metrics.error})
             return metrics
 
-        today = datetime.utcnow().date()
+        # Today's row, found with a half-open datetime range. `func.date(col) == "YYYY-MM-DD"` worked on SQLite
+        # but fails on PostgreSQL ("operator does not exist: date = character varying"), which made every
+        # metrics sync return 500 there.
+        day_start = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
         existing = (
             await db.execute(
                 select(AnalyticsEvent)
                 .where(AnalyticsEvent.campaign_id == social_post.campaign_id)
                 .where(AnalyticsEvent.platform == social_post.platform)
-                .where(func.date(AnalyticsEvent.event_date) == today.isoformat())
+                .where(AnalyticsEvent.event_date >= day_start)
+                .where(AnalyticsEvent.event_date < day_start + timedelta(days=1))
             )
         ).scalars().first()
 

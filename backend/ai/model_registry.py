@@ -16,7 +16,20 @@ ModelSpec fields:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Dict, Literal
+
+_BACKEND_ROOT = Path(__file__).resolve().parents[1]
+
+
+def local_artifact_path(model_id: str) -> Path:
+    """Absolute path of a `local://relative/path` registry artifact.
+
+    Anchored to backend/, not the process cwd, so trained models are found (and
+    retrained ones saved) in the same place however the process was started.
+    """
+    return (_BACKEND_ROOT / model_id.removeprefix("local://")).resolve()
+
 
 ModelType = Literal["causal_lm", "vision_lm", "diffusion", "classifier", "xgboost", "lstm"]
 

@@ -16,6 +16,7 @@ from typing import Any
 
 import torch
 
+from app.core.config import settings
 from ai.device_manager import device_manager
 
 logger = logging.getLogger(__name__)
@@ -41,15 +42,18 @@ def purge(*objects: Any) -> None:
         try:
             torch.cuda.synchronize()
         except Exception:
-            pass
+            logger.warning("cuda_synchronize_failed", exc_info=True)
 
     # 3. Empty CUDA cache
     if device_manager.info.has_cuda:
         try:
             torch.cuda.empty_cache()
+        except Exception:
+            logger.warning("cuda_empty_cache_failed", exc_info=True)
+        try:
             torch.cuda.ipc_collect()
         except Exception:
-            pass
+            logger.warning("cuda_ipc_collect_failed", exc_info=True)
 
     # 4. Python garbage collection (two passes)
     gc.collect()
@@ -64,11 +68,15 @@ def log_vram(label: str = "") -> None:
 
 
 def vram_free_gb() -> float:
-    """Return free VRAM in GB; 999 if not CUDA (unlimited fallback)."""
+    """Return free VRAM in GB; zero on CPU/MPS."""
     if not device_manager.info.has_cuda:
-        return 999.0
-    free = torch.cuda.memory_reserved(0) - torch.cuda.memory_allocated(0)
-    return max(free / 1024 ** 3, 0.0)
+        return 0.0
+    return device_manager.refresh_vram()[1]
+
+
+def vram_budget_gb() -> float:
+    """Return free VRAM available for model loads after preserving the reserve."""
+    return max(vram_free_gb() - settings.AI_VRAM_RESERVE_GB, 0.0)
 
 
 def vram_allocated_gb() -> float:

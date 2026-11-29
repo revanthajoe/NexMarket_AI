@@ -10,7 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.core.security import require_app_api_key
+from app.core.security import require_app_api_key, require_app_or_n8n_access
 from app.db.session import get_db
 from app.models.models import Campaign, ModelVersion, Poster, PosterEvaluation, PosterFeedback
 from app.schemas.schemas import PosterEvaluationRead, PosterFeedbackCreate, PosterFeedbackRead, PosterGenerateRequest, PosterRead
@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/posters", tags=["Posters"])
 
 
-@router.get("/campaign/{campaign_id}", response_model=List[PosterRead])
+@router.get("/campaign/{campaign_id}", response_model=List[PosterRead], dependencies=[Depends(require_app_or_n8n_access)])
 async def list_posters_by_campaign(campaign_id: str, db: AsyncSession = Depends(get_db)):
     from sqlalchemy import select
     result = await db.execute(
@@ -130,7 +130,7 @@ async def generate_posters(
                     payload.campaign_id, len(results), payload.variations,
                 )
                 break
-            raise HTTPException(status_code=500, detail=f"Poster generation failed: {exc}")
+            raise HTTPException(status_code=500, detail="Poster generation failed. See server logs for details.")
 
     return results
 
@@ -159,7 +159,7 @@ async def evaluate_poster(
         logger.error(
             "poster_evaluate_error poster_id=%s error=%s", poster_id, exc, exc_info=True
         )
-        raise HTTPException(status_code=500, detail=f"Poster evaluation failed: {exc}")
+        raise HTTPException(status_code=500, detail="Poster evaluation failed. See server logs for details.")
 
     model_version_id = None
     if normalized.get("source_type") == "PREDICTED":
@@ -192,7 +192,7 @@ async def evaluate_poster(
     return evaluation
 
 
-@router.get("/{poster_id}/feedback", response_model=List[PosterFeedbackRead])
+@router.get("/{poster_id}/feedback", response_model=List[PosterFeedbackRead], dependencies=[Depends(require_app_or_n8n_access)])
 async def list_feedback(poster_id: str, db: AsyncSession = Depends(get_db)):
     result = await db.execute(
         select(PosterFeedback).where(PosterFeedback.poster_id == poster_id).order_by(PosterFeedback.created_at.desc())
@@ -290,7 +290,7 @@ async def regenerate_poster(
         )
     except Exception as exc:
         logger.error("poster_regenerate_error poster_id=%s error=%s", poster_id, exc, exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Poster regeneration failed: {exc}")
+        raise HTTPException(status_code=500, detail="Poster regeneration failed. See server logs for details.")
 
     if not gen or not gen.get("image_url"):
         raise HTTPException(status_code=500, detail="Poster regeneration failed: no image returned")
@@ -356,10 +356,10 @@ async def regenerate_poster(
     except Exception as exc:
         logger.error("poster_regenerate_eval_error poster_id=%s error=%s", source.id, exc, exc_info=True)
         await db.rollback()
-        raise HTTPException(status_code=500, detail=f"Poster regeneration failed after generation: {exc}")
+        raise HTTPException(status_code=500, detail="Poster regeneration failed after generation. See server logs for details.")
 
 
-@router.get("/{poster_id}/evaluations", response_model=List[PosterEvaluationRead])
+@router.get("/{poster_id}/evaluations", response_model=List[PosterEvaluationRead], dependencies=[Depends(require_app_or_n8n_access)])
 async def get_evaluations(poster_id: str, db: AsyncSession = Depends(get_db)):
     result = await db.execute(
         select(PosterEvaluation).where(PosterEvaluation.poster_id == poster_id)

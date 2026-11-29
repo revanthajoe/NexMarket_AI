@@ -8,7 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db
-from app.core.security import require_app_api_key
+from app.core.security import require_app_api_key, require_app_or_n8n_access
 from app.models.models import AdCopy, Campaign
 from app.schemas.schemas import AdCopyGenerateRequest, AdCopyRead
 from app.services.ai.ad_generator import ad_copy_generator
@@ -70,7 +70,7 @@ async def generate_ad_copy(
     return results
 
 
-@router.get("/{campaign_id}", response_model=List[AdCopyRead])
+@router.get("/{campaign_id}", response_model=List[AdCopyRead], dependencies=[Depends(require_app_or_n8n_access)])
 async def get_ad_copies(campaign_id: str, db: AsyncSession = Depends(get_db)):
     result = await db.execute(
         select(AdCopy).where(AdCopy.campaign_id == campaign_id)

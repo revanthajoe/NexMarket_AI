@@ -82,7 +82,7 @@ class PosterRead(BaseModel):
     model_version_id: Optional[str] = None
     created_at: datetime
 
-    model_config = {"from_attributes": True}
+    model_config = {"from_attributes": True, "protected_namespaces": ()}
 
 
 class PosterFeedbackCreate(BaseModel):
@@ -96,6 +96,8 @@ class PosterFeedbackCreate(BaseModel):
     model_version: Optional[str] = None
     model_version_id: Optional[str] = None
     is_fallback: Optional[bool] = None
+
+    model_config = {"protected_namespaces": ()}
 
 
 class PosterFeedbackRead(BaseModel):
@@ -112,7 +114,7 @@ class PosterFeedbackRead(BaseModel):
     is_fallback: Optional[bool]
     created_at: datetime
 
-    model_config = {"from_attributes": True}
+    model_config = {"from_attributes": True, "protected_namespaces": ()}
 
 
 # ─── Poster Evaluation ───────────────────────────────────────────────────────
@@ -138,7 +140,7 @@ class PosterEvaluationRead(BaseModel):
     model_version_id: Optional[str]
     created_at: datetime
 
-    model_config = {"from_attributes": True}
+    model_config = {"from_attributes": True, "protected_namespaces": ()}
 
 
 # ─── Ad Copy ─────────────────────────────────────────────────────────────────
@@ -184,7 +186,7 @@ class AdCopyRead(BaseModel):
     model_version_id: Optional[str] = None
     created_at: datetime
 
-    model_config = {"from_attributes": True}
+    model_config = {"from_attributes": True, "protected_namespaces": ()}
 
 
 # ─── Sentiment ───────────────────────────────────────────────────────────────
@@ -246,7 +248,7 @@ class LeadScoreRead(BaseModel):
     is_fallback: Optional[bool] = None
     model_version_id: Optional[str] = None
 
-    model_config = {"from_attributes": True}
+    model_config = {"from_attributes": True, "protected_namespaces": ()}
 
 
 # ─── Engagement Forecast ─────────────────────────────────────────────────────

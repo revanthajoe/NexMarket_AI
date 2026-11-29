@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import logging
 import re
 from pathlib import Path
@@ -37,16 +38,19 @@ _MAX_NEW_TOKENS = 1024
 # helper is unavailable, the call fails, or the model returns unparsable JSON.
 # It is always marked `fallback` so no consumer can mistake it for a real score.
 _FALLBACK_EVAL = {
-    "overall_score": 72,
+    # All zeros on purpose: this is "unscored", not a mediocre-but-passing 72. Consumers must check
+    # `fallback` (the API/UI show the poster as Unscored and the generator treats it as unknown).
+    "overall_score": 0,
     "dimensions": {
-        "readability": 78, "layout": 70, "branding": 68,
-        "contrast": 82, "cta_visibility": 75, "visual_appeal": 65,
+        "readability": 0, "layout": 0, "branding": 0,
+        "contrast": 0, "cta_visibility": 0, "visual_appeal": 0,
     },
-    "strengths":   ["Good color contrast", "CTA is visible", "Product name is clear"],
-    "weaknesses":  ["Background competes with text", "Font hierarchy unclear"],
-    "suggestions": ["Increase whitespace around headline", "Use single accent for CTA"],
-    "verdict": "good",
-    "fallback": True,   # synthetic score — vision inference did not run
+    "strengths":   [],
+    "weaknesses":  [],
+    "suggestions": [],
+    "verdict": "unscored",
+    "fallback": True,   # synthetic: vision inference did not produce a valid evaluation
+    "unscored": True,
 }
 
 
@@ -181,20 +185,19 @@ class QwenVLService(BaseModelService):
             padding       = True,
         ).to(model_input_device(self._model))
 
-        with torch.no_grad():
-            output_ids = self._model.generate(
-                **inputs,
-                max_new_tokens = _MAX_NEW_TOKENS,
-                do_sample      = False,
-            )
+        def generate(sampled: bool) -> str:
+            kwargs = dict(max_new_tokens=_MAX_NEW_TOKENS)
+            if sampled:
+                # The retry differs from the first (greedy) attempt, otherwise it would only repeat it.
+                kwargs.update(do_sample=True, temperature=0.3, top_p=0.9)
+            else:
+                kwargs.update(do_sample=False)
+            with torch.no_grad():
+                output_ids = self._model.generate(**inputs, **kwargs)
+            trimmed = [out[len(inp):] for inp, out in zip(inputs["input_ids"], output_ids)]
+            return self._processor.batch_decode(trimmed, skip_special_tokens=True)[0].strip()
 
-        # Strip input tokens
-        trimmed = [
-            out[len(inp):]
-            for inp, out in zip(inputs["input_ids"], output_ids)
-        ]
-        raw = self._processor.batch_decode(trimmed, skip_special_tokens=True)[0].strip()
-        return _parse_json_eval(raw)
+        return evaluate_with_retry(generate)
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
@@ -219,14 +222,83 @@ def _load_image_as_base64(image_url: str) -> tuple[str, str]:
     return base64.b64encode(data).decode(), mime
 
 
-def _parse_json_eval(raw: str) -> dict:
-    """Parse JSON from Qwen-VL response, falling back to a default evaluation on failure."""
+_CORE_DIMENSIONS = ("readability", "layout", "branding", "contrast", "cta_visibility", "visual_appeal")
+_TEXT_LISTS = ("strengths", "weaknesses", "suggestions")
+
+
+def _is_score(value) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and 0 <= value <= 100
+    )
+
+
+def _extract_json(raw: str):
+    """The JSON value in a model reply (code fences / prose around it tolerated), or None."""
     cleaned = re.sub(r"^```(?:json)?", "", raw.strip(), flags=re.IGNORECASE)
     cleaned = re.sub(r"```$", "", cleaned.strip()).strip()
-    try:
-        return json.loads(cleaned)
-    except json.JSONDecodeError:
-        logger.warning("qwen_vl json_parse_failed raw_head=%s", raw[:120])
-        # A copy: callers may annotate the result, and mutating the module-level
-        # constant would leak those edits into every later fallback.
-        return dict(_FALLBACK_EVAL)
+    for candidate in (cleaned, _outermost_object(cleaned)):
+        if candidate:
+            try:
+                return json.loads(candidate)
+            except (json.JSONDecodeError, ValueError):
+                continue
+    return None
+
+
+def _outermost_object(text: str):
+    start, end = text.find("{"), text.rfind("}")
+    return text[start: end + 1] if start != -1 and end > start else None
+
+
+def validate_evaluation(parsed) -> dict | None:
+    """Return a cleaned evaluation, or None if the structure or any score is not trustworthy.
+
+    A reply can be valid JSON and still be garbage (a list, a missing score, 150/100, "high"), and a
+    quantised model sometimes emits only "!!!!..." tokens. Neither may be turned into a score.
+    """
+    if not isinstance(parsed, dict) or not _is_score(parsed.get("overall_score")):
+        return None
+    dims = parsed.get("dimensions")
+    if not isinstance(dims, dict):
+        return None
+    for key in _CORE_DIMENSIONS:
+        if not _is_score(dims.get(key)):
+            return None
+    for key, value in dims.items():  # any extra dimension that is present must also be sane
+        if not _is_score(value):
+            return None
+    cleaned = {k: v for k, v in parsed.items() if k not in _TEXT_LISTS}
+    for key in _TEXT_LISTS:
+        value = parsed.get(key, [])
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            return None
+        cleaned[key] = value
+    return cleaned
+
+
+def parse_evaluation(raw: str) -> dict | None:
+    return validate_evaluation(_extract_json(raw))
+
+
+def evaluate_with_retry(generate) -> dict:
+    """Run `generate(sampled)` and validate; at most ONE retry, then an explicit unscored result.
+
+    The result of a failure is never a plausible number: it is the flagged all-zero `_FALLBACK_EVAL`.
+    """
+    for attempt, sampled in enumerate((False, True), start=1):
+        raw = generate(sampled)
+        parsed = parse_evaluation(raw)
+        if parsed is not None:
+            if attempt > 1:
+                logger.info("qwen_vl valid evaluation on retry")
+            return parsed
+        logger.warning("qwen_vl invalid_evaluation attempt=%d raw_head=%r", attempt, raw[:120])
+    return dict(_FALLBACK_EVAL)
+
+
+def _parse_json_eval(raw: str) -> dict:
+    """Validated evaluation from a model reply, else the unscored fallback (a copy: callers annotate it)."""
+    return parse_evaluation(raw) or dict(_FALLBACK_EVAL)

@@ -17,7 +17,7 @@ from typing import Literal, Optional
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.security import require_app_api_key
+from app.core.security import require_app_api_key, require_app_or_n8n_access
 from app.db.session import get_db
 from app.models.models import Campaign
 
@@ -30,6 +30,19 @@ from app.services.ai.brand_kit import (
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/brand-kit", tags=["Brand Kit"])
+
+_BACKEND_ROOT = Path(__file__).resolve().parents[4]
+
+
+def _public_path(p: Optional[str]) -> Optional[str]:
+    """Server filesystem paths must not leak into API responses."""
+    if not p:
+        return None
+    path = Path(p)
+    try:
+        return path.resolve().relative_to(_BACKEND_ROOT).as_posix()
+    except ValueError:
+        return path.name
 
 _MAX_FILE_MB = 10
 _IMAGE_MIME = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}
@@ -76,7 +89,7 @@ async def upload_brand_asset(
         raise HTTPException(415, str(exc)) from exc
     path = save_brand_asset(campaign_id, asset_type, content, f"{asset_type}.{extension}")
     logger.info("brand_kit_upload campaign=%s type=%s", campaign_id, asset_type)
-    return {"status": "ok", "asset_type": asset_type, "path": path}
+    return {"status": "ok", "asset_type": asset_type, "path": _public_path(path)}
 
 
 @router.post("/{campaign_id}/meta")
@@ -111,7 +124,7 @@ async def set_brand_meta(
     return {"status": "ok", **meta}
 
 
-@router.get("/{campaign_id}")
+@router.get("/{campaign_id}", dependencies=[Depends(require_app_or_n8n_access)])
 async def get_brand_kit_info(
     campaign_id: str,
     db: AsyncSession = Depends(get_db),
@@ -122,13 +135,13 @@ async def get_brand_kit_info(
     kit = get_brand_kit(campaign_id)
     return {
         "campaign_id":     campaign_id,
-        "logo":            kit.logo_path,
-        "partner_logo":    kit.partner_logo_path,
-        "product":         kit.product_image_path,
-        "product_cutout":  kit.product_cutout_path,
-        "map_image":       kit.map_image_path,
-        "font_regular":    kit.font_regular_path,
-        "font_bold":       kit.font_bold_path,
+        "logo":            _public_path(kit.logo_path),
+        "partner_logo":    _public_path(kit.partner_logo_path),
+        "product":         _public_path(kit.product_image_path),
+        "product_cutout":  _public_path(kit.product_cutout_path),
+        "map_image":       _public_path(kit.map_image_path),
+        "font_regular":    _public_path(kit.font_regular_path),
+        "font_bold":       _public_path(kit.font_bold_path),
         "language":        kit.language,
         "brand_color_hex": kit.brand_color_hex,
         "phone":           kit.phone,

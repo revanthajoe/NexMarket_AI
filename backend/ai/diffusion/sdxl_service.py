@@ -34,6 +34,7 @@ from ai.device_manager import device_manager
 from ai import memory_manager
 from ai.model_registry import get_spec
 from app.core.config import settings
+from app.utils.filenames import safe_slug
 
 logger = logging.getLogger(__name__)
 
@@ -357,7 +358,7 @@ class SDXLService(BaseModelService):
                 )
 
         image   = result.images[0]
-        slug    = product_name.replace(" ", "_")[:20]
+        slug    = safe_slug(product_name) or "campaign"
         fname   = f"{slug}_v{variation}_{uuid.uuid4().hex[:8]}.png"
         fpath   = _UPLOAD / fname
         image.save(fpath, format="PNG")

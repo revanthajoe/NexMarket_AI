@@ -24,7 +24,7 @@ from app.services.optimization.optimizer import campaign_optimizer
 from app.services.posting.posting_service import available_platforms, social_posting_service
 from app.services.model_metadata import active_model_version_id
 from app.services.sdxl_lora import active_sdxl_runtime
-from app.core.security import require_n8n_access
+from app.core.security import require_app_or_n8n_access, require_n8n_access
 
 router = APIRouter(prefix="/n8n", tags=["n8n Webhooks"])
 
@@ -34,7 +34,7 @@ async def n8n_trigger_campaign(
     payload: N8nTriggerCampaign,
     background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
-    _: None = Depends(require_n8n_access),
+    _: None = Depends(require_app_or_n8n_access),
 ):
     """
     Main entry point called by n8n to kick off the full campaign pipeline.
@@ -75,6 +75,9 @@ async def n8n_trigger_campaign(
         except Exception as e:
             log.warning("Failed to reach n8n webhook (%s). Falling back to local orchestration. Error: %s", url, e)
 
+    # A campaign that is already published stays published when analytics/learning
+    # steps are re-run on it (the recurring n8n analytics job does exactly that).
+    prior_status = campaign.status
     if campaign.status not in {"posted", "failed"} or any(
         step in payload.steps for step in ("poster", "evaluate", "adcopy", "optimize", "post")
     ):
@@ -90,6 +93,7 @@ async def n8n_trigger_campaign(
         platforms: list | None,
         execution_id: str | None,
         force_poster: bool,
+        prior_status: str | None = None,
     ):
         import logging
         from app.db.session import AsyncSessionLocal
@@ -611,7 +615,7 @@ async def n8n_trigger_campaign(
                 # Reuse the same idempotent ACTUAL-outcome reward path as the
                 # optimization endpoint; do not create a second reward engine.
                 if "reward_sync" in steps:
-                    from app.models.models import OptimizationResult
+                    from app.models.models import AnalyticsEvent, OptimizationResult
                     opt_rows = (await bg_db.execute(
                         select(OptimizationResult)
                         .where(OptimizationResult.campaign_id == campaign_id)
@@ -659,6 +663,10 @@ async def n8n_trigger_campaign(
                         .limit(1)
                     )).first()
                     c.status = "posted" if posted else "ready"
+                elif prior_status == "posted":
+                    # Re-running learning steps ("optimize" marks the campaign
+                    # "generating" while it runs) must not un-publish it.
+                    c.status = "posted"
                 elif c.status not in {"posted", "failed"}:
                     c.status = "ready"
                 await bg_db.commit()
@@ -675,7 +683,8 @@ async def n8n_trigger_campaign(
                 async with AsyncSessionLocal() as err_db:
                     failed_c = await err_db.get(Campaign, campaign_id)
                     if failed_c and failed_c.status not in ("posted", "ready"):
-                        failed_c.status = "failed"
+                        # A failed re-run of learning steps leaves a published campaign published.
+                        failed_c.status = "posted" if prior_status == "posted" else "failed"
                         await err_db.commit()
 
     background_tasks.add_task(
@@ -685,6 +694,7 @@ async def n8n_trigger_campaign(
         payload.platforms,
         payload.execution_id,
         payload.force_poster,
+        prior_status,
     )
     return N8nWebhookResponse(
         status="accepted",
@@ -705,7 +715,7 @@ STALE_GENERATING_TIMEOUT_SECONDS = 20 * 60
 async def n8n_campaign_status(
     campaign_id: str,
     db: AsyncSession = Depends(get_db),
-    _: None = Depends(require_n8n_access),
+    _: None = Depends(require_app_or_n8n_access),
 ):
     """n8n polls this to check pipeline progress."""
     campaign = await db.get(Campaign, campaign_id)

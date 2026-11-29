@@ -28,12 +28,12 @@ from sklearn.preprocessing import LabelEncoder
 
 from ai.base_model import BaseModelService
 from ai import memory_manager
-from ai.model_registry import get_spec
+from ai.model_registry import get_spec, local_artifact_path
 
 logger = logging.getLogger(__name__)
 
 _SPEC       = get_spec("xgboost")
-_MODEL_PATH = Path(_SPEC.model_id.replace("local://", ""))
+_MODEL_PATH = local_artifact_path(_SPEC.model_id)
 
 # Label encoders for categorical features (fitted on training data, fixed here)
 _PLATFORMS  = ["instagram", "facebook", "linkedin", "twitter", "email", "other"]

@@ -54,7 +54,14 @@ class BaseModelService(abc.ABC):
             logger.debug("%s already loaded — skipping", self._name)
             return
         logger.info("loading %s", self._name)
-        self._do_load()
+        try:
+            self._do_load()
+        except Exception:
+            try:
+                self._do_unload()
+            except Exception:
+                logger.exception("failed_load_cleanup_failed model=%s", self._name)
+            raise
         self._loaded = True
         logger.info("%s loaded successfully", self._name)
 

@@ -5,12 +5,15 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
+from ai.gpu_guard import GpuBusyError
 from app.core.config import settings
 from app.core.logging import get_logger, setup_logging
+from app.core.slashes import TrailingSlashMiddleware
 from app.api.v1.endpoints import (
     campaigns,
     posters,
@@ -22,6 +25,7 @@ from app.api.v1.endpoints import (
     optimization,
     analytics,
     n8n_webhooks,
+    auth_attempts,
     brand_kit,
 )
 
@@ -44,18 +48,33 @@ async def lifespan(app: FastAPI):
             extra={"message": "Live Telegram mode is enabled without a strong webhook secret"},
         )
 
+    if settings.APP_ENV == "development" and settings.ALLOW_INSECURE_DEV_AUTH:
+        logger.warning(
+            "insecure_dev_auth_enabled",
+            message="ALLOW_INSECURE_DEV_AUTH is on: API key checks are skipped "
+            "for any key that is not configured. Never use outside local development.",
+        )
+
+    if settings.APP_ENV == "development" and settings.ALLOW_INSECURE_WEBHOOKS:
+        logger.warning(
+            "insecure_webhooks_enabled",
+            message="ALLOW_INSECURE_WEBHOOKS is on: the Telegram webhook accepts "
+            "unauthenticated calls when no TELEGRAM_WEBHOOK_SECRET is set. "
+            "Local development only.",
+        )
+
     # Ensure upload directory exists
     import os
     os.makedirs(settings.POSTER_UPLOAD_DIR, exist_ok=True)
 
     if settings.is_sqlite:
-        from app.db.session import Base, engine
+        # Alembic is the single schema authority (see app/db/schema.py). SQLite
+        # dev databases used to be built with create_all, which let them drift
+        # from the migrated PostgreSQL schema. WAL / synchronous / busy_timeout
+        # are applied by the engine's "connect" listener in app.db.session.
+        from app.db.schema import ensure_schema
 
-        # WAL / synchronous / busy_timeout are applied by the engine's "connect"
-        # listener in app.db.session, so they are already set on this connection
-        # and on every other one the process opens.
-        async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
+        await ensure_schema()
 
     from app.db.session import AsyncSessionLocal
     from app.services.model_metadata import register_runtime_models
@@ -65,6 +84,7 @@ async def lifespan(app: FastAPI):
     from app.services.posting.posting_service import social_posting_service
     async with AsyncSessionLocal() as posting_db:
         await social_posting_service.fail_unavailable_live_posts(posting_db)
+        await social_posting_service.fail_interrupted_posts(posting_db)
 
     # Pre-warm ML models in background (non-blocking)
     import asyncio
@@ -93,11 +113,16 @@ async def lifespan(app: FastAPI):
         except Exception as exc:
             logger.info("warmup_sentiment_skipped reason=%s", exc)
 
-    asyncio.create_task(warm_models())
+    if settings.AI_PREWARM_ON_STARTUP:
+        asyncio.create_task(warm_models())
 
     # Publishes due scheduled posts and syncs platform engagement.
     from app.services.posting.worker import start_worker
-    worker_tasks = start_worker()
+    if settings.WORKER_IN_PROCESS:
+        worker_tasks = start_worker()
+    else:
+        worker_tasks = []
+        logger.info("posting_worker_external", message="run `python -m app.worker`")
 
     logger.info("nexmarket_started")
     yield
@@ -106,14 +131,23 @@ async def lifespan(app: FastAPI):
     logger.info("nexmarket_shutting_down")
 
 
+def _docs_enabled() -> bool:
+    return settings.APP_ENV == "development"
+
+
 app = FastAPI(
     title="NexMarket AI",
     description="AI-Powered Marketing Automation Platform",
     version="1.0.0",
     lifespan=lifespan,
-    docs_url="/docs",
-    redoc_url="/redoc",
+    # Trailing slashes are handled by TrailingSlashMiddleware (no 307 redirects).
+    redirect_slashes=False,
+    docs_url="/docs" if _docs_enabled() else None,
+    redoc_url="/redoc" if _docs_enabled() else None,
 )
+
+# ── Trailing slashes: serve /x and /x/ identically, never redirect ───────────
+app.add_middleware(TrailingSlashMiddleware)
 
 # ── CORS ──────────────────────────────────────────────────────────────────────
 app.add_middleware(
@@ -132,6 +166,17 @@ app.mount("/static/posters", StaticFiles(directory=settings.POSTER_UPLOAD_DIR), 
 # ── API Routers ───────────────────────────────────────────────────────────────
 PREFIX = "/api/v1"
 
+
+@app.exception_handler(GpuBusyError)
+async def gpu_busy_handler(_request: Request, exc: GpuBusyError) -> JSONResponse:
+    """A heavy model job could not get a GPU slot in time: ask the caller to retry."""
+    return JSONResponse(
+        status_code=503,
+        content={"detail": str(exc)},
+        headers={"Retry-After": str(exc.retry_after_seconds)},
+    )
+
+
 app.include_router(campaigns.router, prefix=PREFIX)
 app.include_router(posters.router, prefix=PREFIX)
 app.include_router(adcopy.router, prefix=PREFIX)
@@ -143,10 +188,13 @@ app.include_router(optimization.router, prefix=PREFIX)
 app.include_router(analytics.router, prefix=PREFIX)
 app.include_router(n8n_webhooks.router, prefix=PREFIX)
 app.include_router(brand_kit.router, prefix=PREFIX)
+app.include_router(auth_attempts.router, prefix=PREFIX)
 
 
 @app.get("/health")
 async def health():
+    if not _docs_enabled():
+        return {"status": "healthy"}
     return {
         "status": "healthy",
         "env": settings.APP_ENV,

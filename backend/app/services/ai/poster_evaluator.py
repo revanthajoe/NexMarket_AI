@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 
+from ai.gpu_guard import GpuBusyError
 from app.core.config import settings
 from app.core.logging import get_logger
 from app.prompts.templates import VISION_EVALUATION_SYSTEM_PROMPT, VISION_EVALUATION_USER_PROMPT
@@ -57,6 +58,8 @@ class PosterEvaluatorService:
             )
             if raw:
                 return self.normalize(raw)
+        except GpuBusyError:
+            raise  # busy is not a bad poster; let the API answer 503
         except Exception as exc:
             logger.warning("poster_evaluate_fallback error=%s", exc)
 

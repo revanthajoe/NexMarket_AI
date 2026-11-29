@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 from pathlib import Path
 
 from sqlalchemy import select
@@ -9,6 +10,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai.model_registry import ModelSpec, REGISTRY
 from app.models.models import ModelMetadata, ModelVersion
+
+logger = logging.getLogger(__name__)
 
 _BACKEND_ROOT = Path(__file__).resolve().parents[2]
 
@@ -26,8 +29,7 @@ def _artifact_metadata(spec: ModelSpec) -> tuple[str | None, str | None, str]:
     if not spec.model_id.startswith("local://"):
         return None, None, "HUGGINGFACE"
 
-    relative = spec.model_id.removeprefix("local://")
-    path = (_BACKEND_ROOT / relative).resolve()
+    path = (_BACKEND_ROOT / spec.model_id.removeprefix("local://")).resolve()
     if not path.is_file():
         return str(path), None, "UNKNOWN"
 
@@ -58,6 +60,39 @@ async def _canonical_model_metadata(db: AsyncSession, name: str) -> ModelMetadat
     return canonical
 
 
+def _refresh_registry_drift(
+    version: ModelVersion,
+    registry_key: str,
+    configuration: dict,
+    artifact_path: str,
+    artifact_hash: str | None,
+    source: str,
+) -> None:
+    """Keep a registry-managed version row truthful when the registry changes.
+
+    The version label is constant ("configured" / "artifact"), so without this a
+    changed registry model_id, or a retrained local artifact, left the row
+    claiming the old model and the old file hash. Only fields the registry owns
+    are compared; status is never touched (someone may have retired the row).
+    """
+    current = dict(version.configuration or {})
+    owned = ("registry_key", "model_id", "model_type", "use_4bit")
+    config_drift = any(current.get(key) != configuration[key] for key in owned)
+    hash_drift = artifact_hash is not None and version.artifact_hash != artifact_hash
+    path_drift = version.artifact_path != artifact_path
+    if not (config_drift or hash_drift or path_drift):
+        return
+    version.configuration = {**current, **configuration}
+    version.artifact_path = artifact_path
+    version.source = source
+    if artifact_hash is not None:
+        version.artifact_hash = artifact_hash
+    logger.info(
+        "model_registry_drift_refreshed registry_key=%s config=%s hash=%s path=%s",
+        registry_key, config_drift, hash_drift, path_drift,
+    )
+
+
 async def register_runtime_models(db: AsyncSession) -> dict[str, str]:
     """Register the current runtime registry without creating duplicates."""
     version_ids: dict[str, str] = {}
@@ -82,6 +117,12 @@ async def register_runtime_models(db: AsyncSession) -> dict[str, str]:
             )
         )).scalar_one_or_none()
         artifact_path, artifact_hash, source = _artifact_metadata(spec)
+        configuration = {
+            "registry_key": registry_key,
+            "model_id": spec.model_id,
+            "model_type": spec.model_type,
+            "use_4bit": spec.use_4bit,
+        }
         if existing is None:
             existing = ModelVersion(
                 model_id=model.id,
@@ -90,16 +131,16 @@ async def register_runtime_models(db: AsyncSession) -> dict[str, str]:
                 artifact_hash=artifact_hash,
                 source=source,
                 framework=model.framework,
-                configuration={
-                    "registry_key": registry_key,
-                    "model_id": spec.model_id,
-                    "model_type": spec.model_type,
-                    "use_4bit": spec.use_4bit,
-                },
+                configuration=configuration,
                 status="ACTIVE",
             )
             db.add(existing)
             await db.flush()
+        else:
+            _refresh_registry_drift(
+                existing, registry_key, configuration,
+                artifact_path or spec.model_id, artifact_hash, source,
+            )
         version_ids[registry_key] = existing.id
 
     await db.commit()
