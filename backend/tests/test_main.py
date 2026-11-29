@@ -60,6 +60,7 @@ async def test_health(client):
     assert r.json()["status"] == "healthy"
 
 
+@pytest.mark.requires_artifacts("xgboost", "lstm")
 @pytest.mark.asyncio
 async def test_runtime_model_metadata_is_registered_idempotently():
     from sqlalchemy import func, select
@@ -85,6 +86,7 @@ async def test_runtime_model_metadata_is_registered_idempotently():
     assert hashed_count == 2
 
 
+@pytest.mark.requires_artifacts("xgboost")
 @pytest.mark.asyncio
 async def test_model_generated_lead_has_model_version_reference(client):
     from sqlalchemy import select
@@ -225,6 +227,7 @@ async def test_sentiment_fallback_is_not_actual(monkeypatch):
 
 # ── Lead Prediction ───────────────────────────────────────────────────────────
 
+@pytest.mark.requires_artifacts("xgboost")
 @pytest.mark.asyncio
 async def test_lead_prediction(client):
     # Create a campaign first
@@ -323,6 +326,7 @@ async def _seed_actual_history(client, campaign_id: str, count: int = 14):
             ))
         await db.commit()
 
+@pytest.mark.requires_artifacts("lstm")
 @pytest.mark.asyncio
 async def test_forecast_create(client):
     cr = await client.post("/api/v1/campaigns/", json=CAMPAIGN_PAYLOAD)
@@ -1777,6 +1781,7 @@ def test_smoke_distilbert_loads_and_classifies():
         svc.unload()
 
 
+@pytest.mark.requires_artifacts("xgboost")
 def test_smoke_xgboost_loads_and_scores():
     from ai.lead.xgboost_service import XGBoostService
 
@@ -1812,6 +1817,7 @@ def test_xgboost_training_eligibility_requires_actual_observed_labels():
     assert eligible == records[:2]
 
 
+@pytest.mark.requires_artifacts("lstm")
 def test_smoke_lstm_loads_and_forecasts():
     import numpy as np
     from ai.forecasting.lstm_service import LSTMService
@@ -2182,11 +2188,13 @@ async def test_pipeline_step_sentiment_is_idempotent(client):
         ))
         await db.commit()
 
+    triggers = []
     for _ in range(2):
-        await client.post(
+        triggered = await client.post(
             "/api/v1/n8n/trigger/campaign",
             json={"campaign_id": cid, "steps": ["sentiment"]},
         )
+        triggers.append((triggered.status_code, triggered.text[:400]))
 
     async with AsyncSessionLocal() as db:
         rows = (
@@ -2196,7 +2204,14 @@ async def test_pipeline_step_sentiment_is_idempotent(client):
         ).scalars().all()
 
     first_count = len(rows)
-    assert first_count == 2, "one actual comment should produce one prediction"
+    # The message carries what is needed to diagnose a failure that cannot be
+    # reproduced on demand (this test failed once in a full run and never again):
+    # the trigger responses and what was actually stored.
+    assert first_count == 2, (
+        "one actual comment should produce one prediction; "
+        f"trigger responses={triggers}; "
+        f"stored={[(r.model_used, r.label, r.source_type) for r in rows]}"
+    )
 
     await client.post(
         "/api/v1/n8n/trigger/campaign",
@@ -2213,6 +2228,7 @@ async def test_pipeline_step_sentiment_is_idempotent(client):
     )
 
 
+@pytest.mark.requires_artifacts("xgboost")
 @pytest.mark.asyncio
 async def test_pipeline_step_lead_prediction_creates_db_record(client):
     """
@@ -2250,6 +2266,7 @@ async def test_pipeline_step_lead_prediction_creates_db_record(client):
     assert 0.0 <= row.purchase_probability <= 1.0
 
 
+@pytest.mark.requires_artifacts("xgboost")
 @pytest.mark.asyncio
 async def test_pipeline_step_lead_prediction_is_idempotent(client):
     """Re-triggering 'lead_prediction' must not create a second actual-signal row."""
@@ -2281,6 +2298,7 @@ async def test_pipeline_step_lead_prediction_is_idempotent(client):
     assert rows[0].lead_identifier == "pipeline_actual_signal"
 
 
+@pytest.mark.requires_artifacts("lstm")
 @pytest.mark.asyncio
 async def test_pipeline_step_forecast_creates_db_record(client):
     """
@@ -2323,6 +2341,7 @@ async def test_pipeline_step_forecast_creates_db_record(client):
     ), "EngagementForecast must have at least one predicted series"
 
 
+@pytest.mark.requires_artifacts("lstm")
 @pytest.mark.asyncio
 async def test_pipeline_step_forecast_is_idempotent(client):
     """Re-triggering 'forecast' must not create a second EngagementForecast row."""
@@ -2353,6 +2372,7 @@ async def test_pipeline_step_forecast_is_idempotent(client):
     )
 
 
+@pytest.mark.requires_artifacts("xgboost", "lstm")
 @pytest.mark.asyncio
 async def test_pipeline_all_three_new_steps_produce_records(client):
     """

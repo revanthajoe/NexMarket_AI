@@ -57,6 +57,11 @@ os.environ["USE_SQLITE_FALLBACK"] = "true"
 # Tests must not publish to real integrations just because a developer's local
 # .env enables live mode. Individual live-adapter tests monkeypatch the adapter.
 os.environ["SOCIAL_MODE"] = "mock"
+# Existing tests call protected routes without keys; keyless access is an explicit
+# dev-only opt-in (see ALLOW_INSECURE_DEV_AUTH). Auth tests monkeypatch it off.
+os.environ["ALLOW_INSECURE_DEV_AUTH"] = "true"
+# Some tests post to the Telegram webhook without a secret; that is a separate dev-only opt-in.
+os.environ["ALLOW_INSECURE_WEBHOOKS"] = "true"
 
 # Import AFTER the env override above, and this is deliberately the first
 # import of anything under `app.*` in the whole test process — it's what
@@ -109,3 +114,38 @@ _sync_engine.dispose()
 def pytest_sessionfinish(session, exitstatus) -> None:
     """Remove the throwaway test database once the whole run finishes."""
     _remove_db_files()
+
+
+def _missing_artifacts(kinds) -> list[str]:
+    """Paths of the git-ignored trained artifacts that do not exist."""
+    from ai.model_registry import get_spec, local_artifact_path
+
+    missing = []
+    if "xgboost" in kinds:
+        path = local_artifact_path(get_spec("xgboost").model_id)
+        if not path.is_file():
+            missing.append(str(path))
+    if "lstm" in kinds:
+        path = local_artifact_path(get_spec("lstm").model_id)
+        for needed in (path, path.with_suffix(".scaler.npz")):
+            if not needed.is_file():
+                missing.append(str(needed))
+    return missing
+
+
+def pytest_collection_modifyitems(config, items) -> None:
+    """Skip `requires_artifacts` tests, loudly and with the reason, when the trained artifacts are absent.
+
+    Nothing is skipped when they exist, so a developer machine runs the full strict assertions.
+    """
+    for item in items:
+        marker = item.get_closest_marker("requires_artifacts")
+        if marker is None:
+            continue
+        missing = _missing_artifacts(marker.args or ("xgboost", "lstm"))
+        if missing:
+            item.add_marker(pytest.mark.skip(
+                reason="trained artifact(s) not present (git-ignored; train or copy them into backend/ml): "
+                + ", ".join(missing)
+            ))
+

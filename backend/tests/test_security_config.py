@@ -28,6 +28,9 @@ def test_production_settings_accept_strong_secrets():
         N8N_API_KEY="n" * 40,
         TELEGRAM_WEBHOOK_SECRET="t" * 20,
         APP_API_KEY="a" * 40,
+        # conftest enables the dev bypass via env; production must not inherit it
+        ALLOW_INSECURE_DEV_AUTH=False,
+        ALLOW_INSECURE_WEBHOOKS=False,
         USE_SQLITE_FALLBACK=False,
     )
     assert settings.APP_ENV == "production"
@@ -101,3 +104,14 @@ def test_brand_asset_signature_validation_rejects_mismatched_content():
 
 def test_brand_asset_signature_validation_accepts_png():
     validate_asset_bytes("logo", b"\x89PNG\r\n\x1a\npayload", "png")
+
+
+@pytest.mark.parametrize("origins", ["*", "http://localhost:3000,*"])
+def test_settings_reject_wildcard_cors_origin(origins):
+    with pytest.raises(ValueError, match="CORS_ORIGINS"):
+        Settings(CORS_ORIGINS=origins)
+
+
+def test_settings_accept_explicit_cors_origins():
+    settings = Settings(CORS_ORIGINS="http://localhost:3000,http://localhost:3010")
+    assert "*" not in settings.cors_origins_list
