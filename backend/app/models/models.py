@@ -609,3 +609,31 @@ class BanditState(Base):
     __table_args__ = (
         UniqueConstraint("context_hash", "arm_id", name="uix_bandit_context_arm"),
     )
+
+
+class WorkerLease(Base):
+    """A named lease so exactly one process owns a singleton job (e.g. Telegram polling).
+
+    Works across the API process, a standalone worker and separate containers
+    because it lives in the shared database. The owner renews before `expires_at`;
+    if it dies, the lease expires and another process takes over.
+    """
+    __tablename__ = "worker_leases"
+
+    name: Mapped[str] = mapped_column(String(100), primary_key=True)
+    owner_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+
+class LoginAttempt(Base):
+    """Failed-login counters for the owner login (account / client / global keys).
+
+    Persistent and shared by every frontend instance, unlike the in-memory map it
+    replaces. `key` is "acct:<hash>", "ip:<addr>" or "global".
+    """
+    __tablename__ = "login_attempts"
+
+    key: Mapped[str] = mapped_column(String(128), primary_key=True)
+    failures: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    window_started_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    locked_until: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)

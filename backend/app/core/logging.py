@@ -33,6 +33,12 @@ def setup_logging() -> None:
         cache_logger_on_first_use=True,
     )
 
+    # structlog hands events to the stdlib logging system, whose root logger defaults to WARNING with no
+    # handler: without this every INFO event (worker started, pipeline finished, ...) was silently dropped in
+    # production containers. basicConfig is a no-op when handlers exist (uvicorn, pytest); the level is set anyway.
+    logging.basicConfig(level=log_level, format="%(message)s", stream=sys.stdout)
+    logging.getLogger().setLevel(log_level)
+
     # Silence noisy third-party libraries
     for noisy in ("httpx", "httpcore", "transformers"):
         logging.getLogger(noisy).setLevel(logging.WARNING)

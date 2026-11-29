@@ -11,10 +11,15 @@ from app.db.session import Base
 import app.models.models  # ensure models are registered
 
 config = context.config
-config.set_main_option("sqlalchemy.url", settings.effective_sync_database_url)
+config.set_main_option(
+    "sqlalchemy.url",
+    config.attributes.get("sqlalchemy_url_override") or settings.effective_sync_database_url,
+)
 
-if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+# app.db.schema.ensure_schema runs migrations inside the API process; it sets
+# skip_logging_config so Alembic does not clobber the application's logging.
+if config.config_file_name is not None and not config.attributes.get("skip_logging_config"):
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 target_metadata = Base.metadata
 
