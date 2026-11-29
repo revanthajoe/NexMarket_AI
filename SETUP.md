@@ -187,3 +187,84 @@ curl -X POST http://localhost:8000/api/v1/campaigns/ \
 
 **Last Updated**: 2026-07-23  
 **Status**: ✅ Ready for development (pending DB setup)
+
+---
+
+## Deploying with Docker Compose
+
+```bash
+cd docker
+cp ../backend/.env.example ../backend/.env   # then edit: APP_ENV=production, real keys
+```
+
+Required environment (shell or `docker/.env`; compose refuses to start without them):
+
+| Variable | Purpose |
+|---|---|
+| `POSTGRES_PASSWORD` | Database password (the DB is not published on a host port) |
+| `APP_API_KEY` | Shared key; must equal the backend `APP_API_KEY` (32+ chars in production) |
+| `N8N_API_KEY` | Sent by n8n to the backend; must equal the backend `N8N_API_KEY` |
+| `N8N_VERSION` | **Pinned** n8n image tag (verified: `2.49.8`) |
+| `N8N_ENCRYPTION_KEY` | Encrypts n8n credentials; keep it stable, losing it makes stored credentials unreadable |
+| `N8N_OWNER_EMAIL`, `N8N_OWNER_PASSWORD` | Optional: creates the n8n owner account on first start (otherwise n8n shows its setup page). Password: 8+ chars, an uppercase letter and a digit |
+| `ADMIN_USERNAME`, `ADMIN_PASSWORD_HASH`, `SESSION_SECRET` | Owner login (`echo 'pw' \| node frontend/scripts/hash-password.mjs`) |
+
+All variables are listed in `docker/.env.example`. Never commit `docker/.env` or `backend/.env`.
+
+```bash
+docker compose up -d --build                                              # production-style, CPU torch
+docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build   # NVIDIA GPU (CUDA torch)
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build  # dev: reload, Postgres on 127.0.0.1
+```
+
+Services: `postgres`, `migrate` (one-shot `alembic upgrade head`), `backend` (API), `worker` (scheduler, metrics
+sync, Telegram polling; run exactly one), `n8n` (provisions the owner account, credential and workflows on start,
+idempotently), `frontend`. The API runs with `WORKER_IN_PROCESS=false`; without Docker, run
+`python -m app.worker` in a second terminal (or leave `WORKER_IN_PROCESS=true` for one-process dev).
+
+The default image uses CPU torch. For the real models set the GPU override and `HF_CACHE_HOST` (host Hugging Face
+cache, mounted read-only so nothing is downloaded again). The trained lead/forecast artifacts are git-ignored; mount
+them through the `ml_data` volume or `backend/ml`, otherwise those endpoints answer with an honest
+"insufficient data" error rather than a fabricated result.
+
+### Schema management
+Alembic is the only schema authority. On SQLite the API runs the migrations at startup; on PostgreSQL run
+`alembic upgrade head` from `backend/`. A legacy SQLite file created before this change is stamped if its
+schema matches the models, otherwise startup stops with instructions (delete the file to recreate it).
+
+### Login
+The browser talks only to the frontend (`/api/backend/*` proxy). The proxy requires the owner session and adds
+`APP_API_KEY` server-side, so the key is not in the JS bundle. For local development without a login set
+`ALLOW_INSECURE_DEV_AUTH=true` in `frontend/.env` (and in `backend/.env` for keyless backend calls).
+
+- **Lockout:** 8 failed attempts lock the account for 5 minutes (60 failures lock everything). The counters live in
+  the backend database, so they are shared by every frontend instance and survive restarts; if the backend is down,
+  sign-in returns 503 rather than skipping the lockout. Someone who keeps failing the owner's login can lock the
+  owner out for 5-minute stretches; that is the deliberate cost of an account-based lock.
+- **Client address:** `X-Forwarded-For` is ignored unless `TRUSTED_PROXY_COUNT` says how many reverse proxies sit
+  in front of the app; only the address those proxies appended is used.
+- **Sessions are stateless.** Signing out clears the cookie; a copied cookie stays valid until it expires
+  (`SESSION_TTL_SECONDS`, default 7 days). To invalidate every session at once, change `SESSION_SECRET`. Server-side
+  revocation was considered and not added: it needs a store lookup on every request for a single-owner app.
+- **Secure cookie:** on in production. `http://localhost` works in Chrome/Firefox, not Safari; a plain-HTTP LAN
+  address does not accept Secure cookies. Terminate TLS in front, or set `SESSION_COOKIE_SECURE=false` knowingly.
+
+- **Secret rotation:** `SESSION_SECRET` rotation signs everyone out (acceptable here). `APP_API_KEY` and `N8N_API_KEY`
+  are shared secrets: rotate them in `backend/.env` and `docker/.env` together and restart. The n8n webhooks are
+  protected by the `N8N_API_KEY` header credential; anyone holding that key can trigger the pipeline jobs.
+- **Known limits (accepted, not hidden):** no per-session revocation; lockout is per account and per client address
+  (so it depends on a correct `TRUSTED_PROXY_COUNT`); a single owner account; HTTP behind a proxy needs the proxy to
+  terminate TLS for Secure cookies.
+
+### Telegram
+Only one process may poll Telegram. The loop takes a database lease (`telegram-poller`), so the API's in-process
+loop and `python -m app.worker` can both be started safely: only the lease holder polls, the other waits and takes
+over within `TELEGRAM_LEASE_TTL_SECONDS` if the owner dies. The webhook always requires `TELEGRAM_WEBHOOK_SECRET`
+when it is set; with no secret it is rejected unless `APP_ENV=development` and `ALLOW_INSECURE_WEBHOOKS=true`.
+
+### Publishing guarantees
+Not exactly-once: see [docs/posting-delivery.md](docs/posting-delivery.md).
+
+### Tests
+`pytest -m "not heavy"` works from the repo root or `backend/`. GPU tests: `pytest -m heavy` (alone, 6 GB GPU).
+More: [docs/dependencies.md](docs/dependencies.md), [docs/model-layer.md](docs/model-layer.md).
