@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, ci-validation]  # ci-validation: temporary, remove after the validation run
+    branches: [main]
   pull_request:
 
 concurrency:

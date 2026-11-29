@@ -23,7 +23,7 @@ PASS: fresh upgrade, upgrade from previous revision with data preserved, downgra
 - The `.gitignore` tests now run `git check-ignore` inside a temporary git repo seeded with the real `.gitignore` files (assertions unchanged).
 - Artifact-dependent tests carry `@pytest.mark.requires_artifacts`; unit coverage with deterministic fixture models is in `tests/test_ml_fixture_models.py`.
 - `test_n8n_workflows` route check now reads OpenAPI paths (pinned FastAPI 0.141 nests included routers). Yanked `av==18.1.0` bumped to `18.1.1`.
-- GitHub Actions: see the latest result recorded below (NOT TESTED until the run completes). Heavy GPU tests stay under `-m heavy`.
+- GitHub Actions: **PASS**. Run `46242332590` on branch `ci-validation` (commit `5827d4b`): backend job PASS (CPU torch, PostgreSQL service), frontend job PASS. https://github.com/revanthajoe/NexMarket_AI/actions/runs/46242332590. The temporary `ci-validation` push trigger has been removed again. Heavy GPU tests stay under `-m heavy`.
 
 ## Reliability fixes
 - Qwen-VL: output validated, one bounded sampled retry, otherwise explicit "unscored" (never approved). PASS (unit tests).
@@ -34,10 +34,10 @@ PASS: fresh upgrade, upgrade from previous revision with data preserved, downgra
 Backend `pytest -m "not heavy"`: 364 passed, 2 skipped (PG-gated without `TEST_POSTGRES_ADMIN_URL`). Frontend vitest: 57 passed; `tsc --noEmit` clean. `next build`: PASS.
 
 ## Remaining risks
-- GitHub Actions and in-container GPU model E2E not executed.
+- In-container GPU model inference not yet verified (see the Docker GPU section when completed).
 - Sessions cannot be revoked individually; single owner account.
 - Real social platforms and live Telegram were never exercised (mock mode only, by design).
 - Lead/forecast artifacts are git-ignored; deployments must supply them or those features report insufficient data.
 
 ## Next action
-Read the `ci-validation` Actions result, then decide on merging to main.
+Finish the Docker GPU inference validation, then decide on merging `ci-validation` to main.
