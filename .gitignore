@@ -10,14 +10,9 @@
 
 # ─── Environment & Secrets ───────────────────────────────────────────────────
 .env
-.env.local
-.env.*.local
-.env.production
-.env.development
+.env.*
 !.env.example
 !.env.template
-backend/.env
-frontend/.env.local
 
 # ─── OS-specific ─────────────────────────────────────────────────────────────
 Thumbs.db
@@ -32,6 +27,10 @@ logs/
 
 # ─── Database ────────────────────────────────────────────────────────────────
 *.db
+# SQLite write-ahead log / shared-memory / journal sidecars
+*.db-shm
+*.db-wal
+*.db-journal
 *.sqlite
 *.sqlite3
 *.dump

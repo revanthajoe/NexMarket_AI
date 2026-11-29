@@ -89,7 +89,6 @@ tweepy>=4.14.0
 # ── Optional cloud fallback (only required if IMAGE_PROVIDER=openai) ──────────
 openai>=1.30.0
 
-# ── Dev / Test ────────────────────────────────────────────────────────────────
-pytest>=8.2.0
-pytest-asyncio>=0.23.0
+# ── Runtime config ────────────────────────────────────────────────────────────
+# Test/dev tooling lives in requirements-dev.txt.
 python-dotenv>=1.0.0

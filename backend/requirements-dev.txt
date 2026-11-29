@@ -1,0 +1,5 @@
+# Test / dev tooling. Install with:
+#   pip install -r requirements-dev.txt -c constraints.txt
+-r requirements.txt
+pytest>=8.2.0
+pytest-asyncio>=0.23.0

@@ -1,0 +1,31 @@
+# Line endings: the repository stores LF; working trees check out LF as well, on
+# every OS. (All tracked files were already LF in the index, so adding this
+# rewrites nothing. It removes the "LF will be replaced by CRLF" warnings that
+# core.autocrlf=true gives on Windows.)
+* text=auto eol=lf
+
+# Windows-only scripts keep CRLF.
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Never touch binary files.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.ttf binary
+*.otf binary
+*.woff binary
+*.woff2 binary
+*.pdf binary
+*.zip binary
+*.gz binary
+*.safetensors binary
+*.pt binary
+*.pth binary
+*.npz binary
+*.npy binary
+*.ipynb text

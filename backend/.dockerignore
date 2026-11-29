@@ -1,0 +1,21 @@
+# Secrets — never bake local env files into images
+.env
+.env.*
+!.env.example
+
+# Local runtime artifacts
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.db
+*.sqlite*
+backups/
+
+# Generated assets & local model weights
+assets/posters/
+assets/brand_kits/
+ml/lstm/
+ml/xgboost_model/
+ml/lora/

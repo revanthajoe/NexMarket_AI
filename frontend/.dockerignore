@@ -1,0 +1,9 @@
+# Secrets — never bake local env files into images
+.env
+.env.*
+!.env.example
+
+# Local runtime artifacts
+node_modules/
+.next/
+*.tsbuildinfo

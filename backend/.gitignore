@@ -28,8 +28,8 @@ MANIFEST
 .venv
 venv/
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
 
 # ─── IDE & Editor ────────────────────────────────────────────────────────────
 .vscode/
