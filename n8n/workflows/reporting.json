@@ -1,0 +1,329 @@
+{
+  "id": "nexmarket-reporting",
+  "name": "NexMarket - Reporting (D)",
+  "active": true,
+  "nodes": [
+    {
+      "id": "d1",
+      "name": "Daily 08:00 UTC",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        100,
+        300
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 8 * * *"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "d0",
+      "name": "Run Report Now",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        100,
+        140
+      ],
+      "webhookId": "nexmarket-report-run",
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "nexmarket-report-run",
+        "authentication": "headerAuth",
+        "responseMode": "onReceived",
+        "options": {
+          "responseCode": 202
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "nexmarket-backend-key",
+          "name": "NexMarket Backend Key"
+        }
+      }
+    },
+    {
+      "id": "d2",
+      "name": "List Campaigns",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        320,
+        300
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "__BACKEND_URL__/api/v1/campaigns/",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "nexmarket-backend-key",
+          "name": "NexMarket Backend Key"
+        }
+      }
+    },
+    {
+      "id": "d3",
+      "name": "Only Posted Campaigns",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        540,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "c-eca481ea",
+              "leftValue": "={{ $json.status }}",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              },
+              "rightValue": "posted"
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "d4",
+      "name": "Fetch Campaign Report",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        760,
+        220
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ '__BACKEND_URL__/api/v1/analytics/' + $json.id + '/report' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "nexmarket-backend-key",
+          "name": "NexMarket Backend Key"
+        }
+      }
+    },
+    {
+      "id": "d5",
+      "name": "Build Digest",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        980,
+        220
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const items = $input.all();\nconst num = (v) => (v === undefined || v === null ? 0 : v);\nconst lines = items.map((item) => {\n  const r = item.json || {};\n  const name = (r.campaign && r.campaign.name) || 'campaign';\n  const t = r.analytics_totals || {};\n  const p = r.publishing || {};\n  const s = (r.sentiment && r.sentiment.total_analyzed) || 0;\n  const l = (r.leads && r.leads.total_scored) || 0;\n  return '- ' + name + ': posts ' + num(p.posted) + '/' + num(p.total_posts) +\n    (num(p.failed) ? ' (' + p.failed + ' failed)' : '') +\n    ', impressions ' + num(t.impressions) + ', clicks ' + num(t.clicks) +\n    ', likes ' + num(t.likes) + ', comments ' + num(t.comments) +\n    ', sentiment analysed ' + s + ', leads scored ' + l;\n});\nconst digest = 'NexMarket daily report (' + new Date().toISOString().slice(0, 10) + ')\\n' +\n  (lines.length ? lines.join('\\n') : 'No posted campaigns.');\nreturn [{ json: { digest, campaigns: items.length } }];"
+      }
+    },
+    {
+      "id": "d6",
+      "name": "Notification Configured",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1200,
+        220
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "c-c873bf1d",
+              "leftValue": "={{ '__NOTIFY_WEBHOOK_URL__' }}",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "d7",
+      "name": "Send Digest",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1420,
+        140
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ '__NOTIFY_WEBHOOK_URL__' }}",
+        "authentication": "none",
+        "options": {
+          "timeout": 15000,
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: $json.digest, content: $json.digest }) }}"
+      }
+    },
+    {
+      "id": "d8",
+      "name": "Digest Kept In Execution History",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        1420,
+        320
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "d9",
+      "name": "No Posted Campaigns",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        760,
+        400
+      ],
+      "parameters": {}
+    }
+  ],
+  "connections": {
+    "Daily 08:00 UTC": {
+      "main": [
+        [
+          {
+            "node": "List Campaigns",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run Report Now": {
+      "main": [
+        [
+          {
+            "node": "List Campaigns",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "List Campaigns": {
+      "main": [
+        [
+          {
+            "node": "Only Posted Campaigns",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Only Posted Campaigns": {
+      "main": [
+        [
+          {
+            "node": "Fetch Campaign Report",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "No Posted Campaigns",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Campaign Report": {
+      "main": [
+        [
+          {
+            "node": "Build Digest",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Digest": {
+      "main": [
+        [
+          {
+            "node": "Notification Configured",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notification Configured": {
+      "main": [
+        [
+          {
+            "node": "Send Digest",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Digest Kept In Execution History",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "UTC",
+    "errorWorkflow": "nexmarket-error-handler"
+  },
+  "pinData": {},
+  "tags": []
+}

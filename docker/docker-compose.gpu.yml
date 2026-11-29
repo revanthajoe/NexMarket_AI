@@ -1,0 +1,22 @@
+# NVIDIA GPU override (SDXL, Qwen, Qwen-VL inside the API container):
+#   docker compose -f docker/docker-compose.yml -f docker/docker-compose.gpu.yml --env-file docker/.env up -d --build
+# Needs Docker with the nvidia runtime (Docker Desktop + WSL2 provides it) and HF_CACHE_HOST, the host's
+# Hugging Face cache, so the multi-GB models are not downloaded again.
+services:
+  backend-image:
+    build:
+      args:
+        TORCH_INDEX_URL: https://download.pytorch.org/whl/cu121
+
+  backend:
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    volumes:
+      - ${HF_CACHE_HOST:?Set HF_CACHE_HOST to your Hugging Face cache directory}:/root/.cache/huggingface
+      # Trained XGBoost / LSTM artifacts live outside git; share them read-only.
+      - ../backend/ml:/app/ml:ro

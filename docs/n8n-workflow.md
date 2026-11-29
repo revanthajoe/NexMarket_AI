@@ -1,90 +1,61 @@
-# n8n Workflow
+# n8n automation
 
-## Shape: thin trigger-and-poll, not per-platform branching
+n8n is the orchestrator only: every AI and posting decision stays in the FastAPI backend, and the workflows
+call authenticated backend endpoints. Five workflows are provisioned automatically (imported, given their
+credential and published) every time the n8n container starts.
 
-`n8n/workflows/campaign_pipeline.json` has exactly one `httpRequest` node that
-matters for orchestration logic: **Trigger Backend Pipeline**, which calls
+| | Workflow | Triggers | What it does |
+|---|---|---|---|
+| **A** | `campaign_pipeline.json` | webhook `POST /webhook/nexmarket-campaign` | create (poster, evaluate, ad copy, optimize) → poll until `ready` → publish → poll until `posted` → wait 5 min → analytics → learning steps. Times out / fails with a visible error. |
+| **B** | `automatic_posting.json` | every minute; webhook `nexmarket-posting-run` | `POST /posting/scheduled/run` publishes posts whose time has come |
+| **C** | `analytics_processing.json` | every 15 min; webhook `nexmarket-analytics-run` | for every `posted` campaign: sync platform metrics, then run `analytics, sentiment, lead_prediction, forecast, reward_sync` |
+| **D** | `reporting.json` | daily 08:00 UTC; webhook `nexmarket-report-run` | for every `posted` campaign: fetch `/analytics/{id}/report`, build a digest, send it to the notification webhook if one is configured |
+| **E** | `error_handler.json` | n8n Error Trigger | A–D name it as their error workflow; formats the failure and sends it to the notification webhook if configured |
 
-```
-POST /api/v1/n8n/trigger/campaign
-{
-  "campaign_id": "...",
-  "steps": ["poster","adcopy","evaluate","forecast","optimize","post"],
-  "platforms": <passed through from the incoming webhook payload, or omitted>
-}
-```
+The backend and the worker already run a scheduler and a metrics loop. B and C drive the same idempotent
+endpoints (the scheduler claims each due post atomically; metrics are upserted per campaign/platform/day), so
+running both is harmless. Use either, or both.
 
-The backend runs every step of the pipeline sequentially inside one
-`BackgroundTasks` coroutine (`run_pipeline` in
-`backend/app/api/v1/endpoints/n8n_webhooks.py`) on its own DB session. n8n's
-only other job is to poll:
+## How it is wired
 
-```
-GET /api/v1/n8n/status/{campaign_id}
-→ { "campaign_id", "status", "posts": [{ "platform", "status", "is_mock" }] }
-```
+* **One credential.** `provision.mjs` creates a single *Header Auth* credential, `X-N8N-API-Key = N8N_API_KEY`.
+  The webhook triggers (so only the backend or an operator holding the key can start a run) and every backend
+  HTTP node use it. No workflow file contains the key.
+* **No `$env` in workflows.** n8n 2.x blocks `$env` in expressions. The backend URL and the notification URL are
+  substituted into the templates when they are imported (`__BACKEND_URL__`, `__NOTIFY_WEBHOOK_URL__`).
+* **The webhook answers immediately** (202). The pipeline runs for minutes, and the backend's hand-off call gives
+  up after 5 s; a webhook that answered only at the end made it time out and then start a *second*, local run.
+  Outcomes now show as n8n executions: a stalled stage ends in a red "… Timed Out" / "… Failed" node, which also
+  fires workflow E.
+* **Hand-off.** `POST /api/v1/n8n/trigger/campaign` without an `execution_id` forwards to the webhook; if n8n is
+  unreachable the backend runs the pipeline itself.
+* Re-running analytics/learning steps never un-publishes a campaign (`posted` stays `posted`).
 
-until `status` leaves `"generating"`. There is no Switch node, no per-platform
-branch, and no second call into FastAPI per platform — everything after the
-initial trigger is polling.
+## Configuration
 
-**Why not branch per platform in n8n?** Nothing else in this workflow (or
-this codebase) uses that model, and it would mean the step sequencing
-(poster → adcopy → evaluate → forecast → optimize → post, each depending on
-the last) exists twice — once in n8n's graph, once in the backend's
-`run_pipeline` — with every future change needing both kept in sync. Instead,
-the trigger payload gained a `platforms` list, and the backend's own `"post"`
-step loops over it, reusing the exact same
-`create_posts_for_platforms` / `publish_platforms` helpers the standalone
-`/posting/campaign/{id}/publish` endpoint uses (see
-[social-media-integration.md](social-media-integration.md)).
+| Variable | Where | Purpose |
+|---|---|---|
+| `N8N_API_KEY` | backend **and** n8n | shared key; must be identical |
+| `N8N_ENCRYPTION_KEY` | n8n | encrypts stored credentials; required and must never change |
+| `NEXMARKET_BACKEND_URL` | n8n | default `http://backend:8000` |
+| `NEXMARKET_NOTIFY_WEBHOOK_URL` | n8n | optional Slack/Discord/Teams-style incoming webhook for failures and the daily digest |
+| `N8N_VERSION` | compose | pinned image tag (verified: `2.49.8`) |
 
-## Idempotency
+## Provisioning (`n8n/provision/provision.mjs`)
 
-Each step checks for existing rows before running — a poster or ad-copy step
-skips generation entirely if the campaign already has one, so re-triggering a
-pipeline that partially ran doesn't create duplicate posters/ad-copy rows.
+`render` → `n8n import:credentials` → `n8n import:workflow` → `n8n publish:workflow` (each id) → `n8n start`.
+`--activeState=fromJson` is not used: n8n only supports it in queue mode. `node provision.mjs --render-only DIR`
+renders without n8n (used by the tests). After a first start, webhooks can take up to about a minute to become
+reachable while n8n finishes activating the published workflows.
 
-## Per-platform independence in the pipeline
+## Owner account
 
-The `"post"` step never `raise`s on a single platform's publish failure — it
-used to (publishing to exactly one platform, wrapped in a bare `raise` that
-failed the *entire* campaign on that platform's error), which was a real bug
-found and fixed in this pass. Now:
+n8n ≥ 1.0 ignores `N8N_BASIC_AUTH_*`. The editor is protected only by the owner account created at first visit,
+so the compose file publishes n8n on `127.0.0.1` only. Create the owner account immediately after the first start.
 
-```python
-target_platforms = platforms or (
-    [results["optimization"]["recommended_platform"]]
-    if results.get("optimization", {}).get("recommended_platform")
-    else [c.preferred_platform]
-)
-posts = await social_posting_service.create_posts_for_platforms(...)
-await social_posting_service.publish_platforms(bg_db, posts, text_content, image_url)
-```
+## Tests
 
-A campaign with `platforms: ["instagram", "telegram"]` where only Telegram
-succeeds still reaches `status: "posted"` — Instagram's `SocialPost` row is
-the only place that failure shows up.
-
-## Failure handling for the pipeline itself
-
-If any *other* step (poster generation, ad copy, optimization) raises, the
-outer `except` rolls back only that step's uncommitted work (earlier steps
-already committed independently — a poster that cost GPU time is kept even
-if a later step fails) and marks `campaign.status = "failed"` on a fresh
-session, so the frontend's poll loop can stop and report it.
-
-## Stale-pipeline recovery
-
-`GET /n8n/status/{id}` self-heals a campaign stuck at `"generating"` for more
-than `STALE_GENERATING_TIMEOUT_SECONDS` (20 minutes) by marking it `"failed"`
-on the next status poll — this covers a dev-server restart mid-pipeline,
-which silently kills the background task before it can write any final
-status itself.
-
-## Other webhook endpoints
-
-- `POST /n8n/analytics/ingest` — n8n can push analytics events from platform
-  APIs it polls independently of the pipeline.
-- `POST /n8n/report/trigger` — placeholder that returns a report URL; report
-  generation itself is not implemented here.
+* `backend/tests/test_n8n_workflows.py` (CI): valid graphs, credential use, no `$env`/keys, webhook auth, every
+  URL maps to a real backend route, placeholders rendered, the key never printed.
+* End to end (manual, needs Node 24): `npm i n8n@2.49.8`, run the backend, run `provision.mjs` with
+  `N8N_BIN="node …/n8n/bin/n8n"`, then fire the webhooks with and without the key.

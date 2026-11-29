@@ -1,0 +1,253 @@
+{
+  "id": "nexmarket-analytics-processing",
+  "name": "NexMarket - Analytics Processing (C)",
+  "active": true,
+  "nodes": [
+    {
+      "id": "c1",
+      "name": "Every 15 Minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        100,
+        300
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 15
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "c0",
+      "name": "Run Analytics Now",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        100,
+        140
+      ],
+      "webhookId": "nexmarket-analytics-run",
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "nexmarket-analytics-run",
+        "authentication": "headerAuth",
+        "responseMode": "onReceived",
+        "options": {
+          "responseCode": 202
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "nexmarket-backend-key",
+          "name": "NexMarket Backend Key"
+        }
+      }
+    },
+    {
+      "id": "c2",
+      "name": "List Campaigns",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        320,
+        300
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "__BACKEND_URL__/api/v1/campaigns/",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "nexmarket-backend-key",
+          "name": "NexMarket Backend Key"
+        }
+      }
+    },
+    {
+      "id": "c3",
+      "name": "Only Posted Campaigns",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        540,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "c-eca481ea",
+              "leftValue": "={{ $json.status }}",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              },
+              "rightValue": "posted"
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "c4",
+      "name": "Sync Platform Metrics",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        760,
+        220
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ '__BACKEND_URL__/api/v1/posting/metrics/sync/' + $json.id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 300000
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({}) }}"
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "nexmarket-backend-key",
+          "name": "NexMarket Backend Key"
+        }
+      }
+    },
+    {
+      "id": "c5",
+      "name": "Run Analytics Steps",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        980,
+        220
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "__BACKEND_URL__/api/v1/n8n/trigger/campaign",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 60000,
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ campaign_id: $('Only Posted Campaigns').item.json.id, steps: ['analytics','sentiment','lead_prediction','forecast','reward_sync'], execution_id: String($execution.id) }) }}"
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "nexmarket-backend-key",
+          "name": "NexMarket Backend Key"
+        }
+      }
+    },
+    {
+      "id": "c6",
+      "name": "No Posted Campaigns",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        760,
+        400
+      ],
+      "parameters": {}
+    }
+  ],
+  "connections": {
+    "Every 15 Minutes": {
+      "main": [
+        [
+          {
+            "node": "List Campaigns",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run Analytics Now": {
+      "main": [
+        [
+          {
+            "node": "List Campaigns",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "List Campaigns": {
+      "main": [
+        [
+          {
+            "node": "Only Posted Campaigns",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Only Posted Campaigns": {
+      "main": [
+        [
+          {
+            "node": "Sync Platform Metrics",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "No Posted Campaigns",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sync Platform Metrics": {
+      "main": [
+        [
+          {
+            "node": "Run Analytics Steps",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "UTC",
+    "errorWorkflow": "nexmarket-error-handler"
+  },
+  "pinData": {},
+  "tags": []
+}

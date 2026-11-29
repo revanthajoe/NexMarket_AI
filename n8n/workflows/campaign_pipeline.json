@@ -1,374 +1,986 @@
 {
-  "name": "NexMarket — Full Campaign Pipeline",
+  "id": "nexmarket-campaign-pipeline",
+  "name": "NexMarket - Campaign Pipeline (A)",
+  "active": true,
   "nodes": [
     {
       "id": "1",
       "name": "Webhook Trigger",
       "type": "n8n-nodes-base.webhook",
-      "position": [100, 300],
+      "typeVersion": 2,
+      "position": [
+        100,
+        300
+      ],
+      "webhookId": "nexmarket-campaign",
       "parameters": {
-        "path": "nexmarket-campaign",
         "httpMethod": "POST",
-        "responseMode": "responseNode"
+        "path": "nexmarket-campaign",
+        "authentication": "headerAuth",
+        "responseMode": "onReceived",
+        "options": {
+          "responseCode": 202
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "nexmarket-backend-key",
+          "name": "NexMarket Backend Key"
+        }
       }
     },
     {
       "id": "2",
       "name": "Validate Payload",
       "type": "n8n-nodes-base.if",
-      "position": [300, 300],
+      "typeVersion": 2.2,
+      "position": [
+        300,
+        300
+      ],
       "parameters": {
         "conditions": {
-          "string": [{"value1": "={{ $json.campaign_id }}", "operation": "isNotEmpty"}]
-        }
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "c-902edb73",
+              "leftValue": "={{ $json.body.campaign_id }}",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
       }
     },
     {
       "id": "9",
-      "name": "Error Handler",
-      "type": "n8n-nodes-base.respondToWebhook",
-      "position": [300, 500],
+      "name": "Invalid Payload",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [
+        300,
+        500
+      ],
       "parameters": {
-        "responseCode": 400,
-        "responseBody": "{\"error\": \"Invalid payload — campaign_id required\"}"
+        "errorType": "errorMessage",
+        "errorMessage": "Invalid payload - campaign_id required"
       }
     },
-    
     {
       "id": "3",
       "name": "Trigger Creation",
       "type": "n8n-nodes-base.httpRequest",
-      "position": [500, 300],
+      "typeVersion": 4.2,
+      "position": [
+        500,
+        300
+      ],
       "parameters": {
         "method": "POST",
-        "url": "={{ ($env.NEXMARKET_BACKEND_URL || 'http://localhost:8000') + '/api/v1/n8n/trigger/campaign' }}",
-        "bodyType": "json",
-        "body": "={{ JSON.stringify({ campaign_id: $('Webhook Trigger').item.json.campaign_id, steps: ['poster','evaluate','adcopy','optimize'], platforms: $('Webhook Trigger').item.json.platforms, force_poster: $('Webhook Trigger').item.json.force_poster || false, execution_id: $execution.id }) }}",
-        "options": {"response": {"response": {"neverError": true}}}
+        "url": "__BACKEND_URL__/api/v1/n8n/trigger/campaign",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 60000,
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ campaign_id: $('Webhook Trigger').item.json.body.campaign_id, steps: ['poster','evaluate','adcopy','optimize'], platforms: $('Webhook Trigger').item.json.body.platforms, force_poster: ($('Webhook Trigger').item.json.body.force_poster || false), execution_id: String($execution.id) }) }}"
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "nexmarket-backend-key",
+          "name": "NexMarket Backend Key"
+        }
       }
     },
     {
       "id": "4",
       "name": "Wait Creation",
       "type": "n8n-nodes-base.wait",
-      "position": [700, 300],
-      "parameters": {"amount": 5, "unit": "seconds"}
+      "typeVersion": 1.1,
+      "position": [
+        700,
+        300
+      ],
+      "webhookId": "wait-4",
+      "parameters": {
+        "amount": 15,
+        "unit": "seconds"
+      }
     },
     {
       "id": "5",
       "name": "Poll Creation Status",
       "type": "n8n-nodes-base.httpRequest",
-      "position": [900, 300],
+      "typeVersion": 4.2,
+      "position": [
+        900,
+        300
+      ],
       "parameters": {
         "method": "GET",
-        "url": "={{ ($env.NEXMARKET_BACKEND_URL || 'http://localhost:8000') + '/api/v1/n8n/status/' + $('Webhook Trigger').item.json.campaign_id }}"
+        "url": "={{ '__BACKEND_URL__/api/v1/n8n/status/' + $('Webhook Trigger').item.json.body.campaign_id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "nexmarket-backend-key",
+          "name": "NexMarket Backend Key"
+        }
       }
     },
     {
       "id": "6",
       "name": "Check Creation Complete",
       "type": "n8n-nodes-base.if",
-      "position": [1100, 300],
+      "typeVersion": 2.2,
+      "position": [
+        1100,
+        300
+      ],
       "parameters": {
         "conditions": {
-          "string": [{"value1": "={{ $json.status }}", "operation": "regex", "value2": "^(ready)$"}]
-        }
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "c-c19b1c92",
+              "leftValue": "={{ $json.status }}",
+              "operator": {
+                "type": "string",
+                "operation": "regex"
+              },
+              "rightValue": "^(ready|posted)$"
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
       }
     },
     {
       "id": "12",
       "name": "Check Creation Failed",
       "type": "n8n-nodes-base.if",
-      "position": [1100, 500],
+      "typeVersion": 2.2,
+      "position": [
+        1100,
+        500
+      ],
       "parameters": {
         "conditions": {
-          "string": [{"value1": "={{ $json.status }}", "operation": "equal", "value2": "failed"}]
-        }
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "c-e9926802",
+              "leftValue": "={{ $json.status }}",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              },
+              "rightValue": "failed"
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
       }
     },
     {
       "id": "14",
       "name": "Check Creation Timeout",
       "type": "n8n-nodes-base.if",
-      "position": [1300, 600],
+      "typeVersion": 2.2,
+      "position": [
+        1300,
+        600
+      ],
       "parameters": {
         "conditions": {
-          "number": [{"value1": "={{ $runIndex }}", "operation": "largerEqual", "value2": 24}]
-        }
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "c-d05c88d5",
+              "leftValue": "={{ $runIndex }}",
+              "operator": {
+                "type": "number",
+                "operation": "gte"
+              },
+              "rightValue": 100
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
       }
     },
     {
       "id": "15",
-      "name": "Respond Creation Timeout",
-      "type": "n8n-nodes-base.respondToWebhook",
-      "position": [1500, 700],
+      "name": "Creation Timed Out",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [
+        1500,
+        700
+      ],
       "parameters": {
-        "responseCode": 202,
-        "responseBody": "={{ JSON.stringify({ status: 'timeout', campaign_id: $('Webhook Trigger').item.json.campaign_id, stage: 'creation' }) }}"
+        "errorType": "errorMessage",
+        "errorMessage": "={{ 'Campaign ' + $('Webhook Trigger').item.json.body.campaign_id + ' did not finish creation in time' }}"
       }
     },
-    
+    {
+      "id": "16",
+      "name": "Creation Failed",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [
+        1300,
+        520
+      ],
+      "parameters": {
+        "errorType": "errorMessage",
+        "errorMessage": "={{ 'Campaign ' + $('Webhook Trigger').item.json.body.campaign_id + ' failed during creation' }}"
+      }
+    },
     {
       "id": "100",
       "name": "Trigger Publish",
       "type": "n8n-nodes-base.httpRequest",
-      "position": [1300, 300],
+      "typeVersion": 4.2,
+      "position": [
+        1300,
+        300
+      ],
       "parameters": {
         "method": "POST",
-        "url": "={{ ($env.NEXMARKET_BACKEND_URL || 'http://localhost:8000') + '/api/v1/n8n/trigger/campaign' }}",
-        "bodyType": "json",
-        "body": "={{ JSON.stringify({ campaign_id: $('Webhook Trigger').item.json.campaign_id, steps: ['post'], platforms: $('Webhook Trigger').item.json.platforms, execution_id: $execution.id }) }}",
-        "options": {"response": {"response": {"neverError": true}}}
+        "url": "__BACKEND_URL__/api/v1/n8n/trigger/campaign",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 60000,
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ campaign_id: $('Webhook Trigger').item.json.body.campaign_id, steps: ['post'], platforms: $('Webhook Trigger').item.json.body.platforms, execution_id: String($execution.id) }) }}"
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "nexmarket-backend-key",
+          "name": "NexMarket Backend Key"
+        }
       }
     },
     {
       "id": "101",
       "name": "Wait Publish",
       "type": "n8n-nodes-base.wait",
-      "position": [1500, 300],
-      "parameters": {"amount": 5, "unit": "seconds"}
+      "typeVersion": 1.1,
+      "position": [
+        1500,
+        300
+      ],
+      "webhookId": "wait-101",
+      "parameters": {
+        "amount": 10,
+        "unit": "seconds"
+      }
     },
     {
       "id": "102",
       "name": "Poll Publish Status",
       "type": "n8n-nodes-base.httpRequest",
-      "position": [1700, 300],
+      "typeVersion": 4.2,
+      "position": [
+        1700,
+        300
+      ],
       "parameters": {
         "method": "GET",
-        "url": "={{ ($env.NEXMARKET_BACKEND_URL || 'http://localhost:8000') + '/api/v1/n8n/status/' + $('Webhook Trigger').item.json.campaign_id }}"
+        "url": "={{ '__BACKEND_URL__/api/v1/n8n/status/' + $('Webhook Trigger').item.json.body.campaign_id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "nexmarket-backend-key",
+          "name": "NexMarket Backend Key"
+        }
       }
     },
     {
       "id": "103",
       "name": "Check Publish Complete",
       "type": "n8n-nodes-base.if",
-      "position": [1900, 300],
+      "typeVersion": 2.2,
+      "position": [
+        1900,
+        300
+      ],
       "parameters": {
         "conditions": {
-          "string": [{"value1": "={{ $json.status }}", "operation": "equal", "value2": "posted"}]
-        }
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "c-eca481ea",
+              "leftValue": "={{ $json.status }}",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              },
+              "rightValue": "posted"
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
       }
     },
     {
       "id": "104",
       "name": "Check Publish Failed",
       "type": "n8n-nodes-base.if",
-      "position": [1900, 500],
+      "typeVersion": 2.2,
+      "position": [
+        1900,
+        500
+      ],
       "parameters": {
         "conditions": {
-          "string": [{"value1": "={{ $json.status }}", "operation": "equal", "value2": "failed"}]
-        }
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "c-e9926802",
+              "leftValue": "={{ $json.status }}",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              },
+              "rightValue": "failed"
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
       }
     },
     {
       "id": "105",
       "name": "Check Publish Timeout",
       "type": "n8n-nodes-base.if",
-      "position": [2100, 600],
+      "typeVersion": 2.2,
+      "position": [
+        2100,
+        600
+      ],
       "parameters": {
         "conditions": {
-          "number": [{"value1": "={{ $runIndex }}", "operation": "largerEqual", "value2": 24}]
-        }
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "c-24b8c87f",
+              "leftValue": "={{ $runIndex }}",
+              "operator": {
+                "type": "number",
+                "operation": "gte"
+              },
+              "rightValue": 60
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
       }
     },
     {
       "id": "106",
-      "name": "Respond Publish Timeout",
-      "type": "n8n-nodes-base.respondToWebhook",
-      "position": [2300, 700],
+      "name": "Publish Timed Out",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [
+        2300,
+        700
+      ],
       "parameters": {
-        "responseCode": 202,
-        "responseBody": "={{ JSON.stringify({ status: 'timeout', campaign_id: $('Webhook Trigger').item.json.campaign_id, stage: 'publish' }) }}"
+        "errorType": "errorMessage",
+        "errorMessage": "={{ 'Campaign ' + $('Webhook Trigger').item.json.body.campaign_id + ' did not finish publishing in time' }}"
       }
     },
-    
+    {
+      "id": "107",
+      "name": "Publish Failed",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [
+        2100,
+        520
+      ],
+      "parameters": {
+        "errorType": "errorMessage",
+        "errorMessage": "={{ 'Campaign ' + $('Webhook Trigger').item.json.body.campaign_id + ' failed during publishing' }}"
+      }
+    },
     {
       "id": "200",
       "name": "Wait Analytics",
       "type": "n8n-nodes-base.wait",
-      "position": [2100, 300],
-      "parameters": {"amount": 5, "unit": "minutes"}
+      "typeVersion": 1.1,
+      "position": [
+        2100,
+        300
+      ],
+      "webhookId": "wait-200",
+      "parameters": {
+        "amount": 5,
+        "unit": "minutes"
+      }
     },
     {
       "id": "201",
       "name": "Trigger Analytics",
       "type": "n8n-nodes-base.httpRequest",
-      "position": [2300, 300],
+      "typeVersion": 4.2,
+      "position": [
+        2300,
+        300
+      ],
       "parameters": {
         "method": "POST",
-        "url": "={{ ($env.NEXMARKET_BACKEND_URL || 'http://localhost:8000') + '/api/v1/n8n/trigger/campaign' }}",
-        "bodyType": "json",
-        "body": "={{ JSON.stringify({ campaign_id: $('Webhook Trigger').item.json.campaign_id, steps: ['analytics'], execution_id: $execution.id }) }}",
-        "options": {"response": {"response": {"neverError": true}}}
+        "url": "__BACKEND_URL__/api/v1/n8n/trigger/campaign",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 60000,
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ campaign_id: $('Webhook Trigger').item.json.body.campaign_id, steps: ['analytics'], execution_id: String($execution.id) }) }}"
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "nexmarket-backend-key",
+          "name": "NexMarket Backend Key"
+        }
       }
     },
     {
       "id": "202",
       "name": "Trigger Learning",
       "type": "n8n-nodes-base.httpRequest",
-      "position": [2500, 300],
+      "typeVersion": 4.2,
+      "position": [
+        2500,
+        300
+      ],
       "parameters": {
         "method": "POST",
-        "url": "={{ ($env.NEXMARKET_BACKEND_URL || 'http://localhost:8000') + '/api/v1/n8n/trigger/campaign' }}",
-        "bodyType": "json",
-        "body": "={{ JSON.stringify({ campaign_id: $('Webhook Trigger').item.json.campaign_id, steps: ['sentiment', 'lead_prediction', 'forecast', 'optimize', 'reward_sync'], execution_id: $execution.id }) }}",
-        "options": {"response": {"response": {"neverError": true}}}
+        "url": "__BACKEND_URL__/api/v1/n8n/trigger/campaign",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 60000,
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ campaign_id: $('Webhook Trigger').item.json.body.campaign_id, steps: ['sentiment','lead_prediction','forecast','optimize','reward_sync'], execution_id: String($execution.id) }) }}"
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "nexmarket-backend-key",
+          "name": "NexMarket Backend Key"
+        }
       }
     },
     {
       "id": "203",
-      "name": "Respond Learning Pending",
-      "type": "n8n-nodes-base.respondToWebhook",
-      "position": [2700, 300],
-      "parameters": {
-        "responseCode": 202,
-        "responseBody": "={{ JSON.stringify({ status: 'learning_pending', campaign_id: $('Webhook Trigger').item.json.campaign_id }) }}"
-      }
-    }
-    ,
+      "name": "Pipeline Complete",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        2700,
+        300
+      ],
+      "parameters": {}
+    },
     {
       "id": "204",
       "name": "Poll Analytics Availability",
       "type": "n8n-nodes-base.httpRequest",
-      "position": [2500, 500],
+      "typeVersion": 4.2,
+      "position": [
+        2500,
+        500
+      ],
       "parameters": {
         "method": "GET",
-        "url": "={{ ($env.NEXMARKET_BACKEND_URL || 'http://localhost:8000') + '/api/v1/analytics/tracking/status?campaign_id=' + $('Webhook Trigger').item.json.campaign_id }}"
+        "url": "={{ '__BACKEND_URL__/api/v1/analytics/tracking/status?campaign_id=' + $('Webhook Trigger').item.json.body.campaign_id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "nexmarket-backend-key",
+          "name": "NexMarket Backend Key"
+        }
       }
     },
     {
       "id": "205",
       "name": "Check Actual Analytics",
       "type": "n8n-nodes-base.if",
-      "position": [2700, 500],
+      "typeVersion": 2.2,
+      "position": [
+        2700,
+        500
+      ],
       "parameters": {
         "conditions": {
-          "boolean": [{"value1": "={{ $json.has_real_data === true }}", "operation": "isTrue"}]
-        }
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "c-e54bc7b9",
+              "leftValue": "={{ $json.has_real_data === true }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
       }
     },
     {
       "id": "206",
       "name": "Check Analytics Timeout",
       "type": "n8n-nodes-base.if",
-      "position": [2900, 700],
+      "typeVersion": 2.2,
+      "position": [
+        2900,
+        700
+      ],
       "parameters": {
         "conditions": {
-          "number": [{"value1": "={{ $runIndex }}", "operation": "largerEqual", "value2": 36}]
-        }
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "c-4d2593bf",
+              "leftValue": "={{ $runIndex }}",
+              "operator": {
+                "type": "number",
+                "operation": "gte"
+              },
+              "rightValue": 36
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
       }
     },
     {
       "id": "207",
       "name": "Wait Analytics Retry",
       "type": "n8n-nodes-base.wait",
-      "position": [3100, 800],
-      "parameters": {"amount": 5, "unit": "minutes"}
+      "typeVersion": 1.1,
+      "position": [
+        3100,
+        800
+      ],
+      "webhookId": "wait-207",
+      "parameters": {
+        "amount": 5,
+        "unit": "minutes"
+      }
     },
     {
       "id": "208",
-      "name": "Respond Analytics Pending",
-      "type": "n8n-nodes-base.respondToWebhook",
-      "position": [3100, 650],
+      "name": "Analytics Still Pending",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [
+        3100,
+        650
+      ],
       "parameters": {
-        "responseCode": 202,
-        "responseBody": "={{ JSON.stringify({ status: 'analytics_pending', campaign_id: $('Webhook Trigger').item.json.campaign_id }) }}"
+        "errorType": "errorMessage",
+        "errorMessage": "={{ 'No real analytics arrived for campaign ' + $('Webhook Trigger').item.json.body.campaign_id + ' within the wait window' }}"
       }
     }
   ],
   "connections": {
     "Webhook Trigger": {
-      "main": [ [ {"node": "Validate Payload", "type": "main", "index": 0} ] ]
+      "main": [
+        [
+          {
+            "node": "Validate Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Validate Payload": {
       "main": [
-        [ {"node": "Trigger Creation", "type": "main", "index": 0} ],
-        [ {"node": "Error Handler", "type": "main", "index": 0} ]
+        [
+          {
+            "node": "Trigger Creation",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Invalid Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
       ]
     },
     "Trigger Creation": {
-      "main": [ [ {"node": "Wait Creation", "type": "main", "index": 0} ] ]
+      "main": [
+        [
+          {
+            "node": "Wait Creation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Wait Creation": {
-      "main": [ [ {"node": "Poll Creation Status", "type": "main", "index": 0} ] ]
+      "main": [
+        [
+          {
+            "node": "Poll Creation Status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Poll Creation Status": {
-      "main": [ [ {"node": "Check Creation Complete", "type": "main", "index": 0} ] ]
+      "main": [
+        [
+          {
+            "node": "Check Creation Complete",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Check Creation Complete": {
       "main": [
-        [ {"node": "Trigger Publish", "type": "main", "index": 0} ],
-        [ {"node": "Check Creation Failed", "type": "main", "index": 0} ]
+        [
+          {
+            "node": "Trigger Publish",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Check Creation Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
       ]
     },
     "Check Creation Failed": {
       "main": [
-        [ {"node": "Error Handler", "type": "main", "index": 0} ],
-        [ {"node": "Check Creation Timeout", "type": "main", "index": 0} ]
+        [
+          {
+            "node": "Creation Failed",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Check Creation Timeout",
+            "type": "main",
+            "index": 0
+          }
+        ]
       ]
     },
     "Check Creation Timeout": {
       "main": [
-        [ {"node": "Respond Creation Timeout", "type": "main", "index": 0} ],
-        [ {"node": "Wait Creation", "type": "main", "index": 0} ]
+        [
+          {
+            "node": "Creation Timed Out",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Wait Creation",
+            "type": "main",
+            "index": 0
+          }
+        ]
       ]
     },
     "Trigger Publish": {
-      "main": [ [ {"node": "Wait Publish", "type": "main", "index": 0} ] ]
+      "main": [
+        [
+          {
+            "node": "Wait Publish",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Wait Publish": {
-      "main": [ [ {"node": "Poll Publish Status", "type": "main", "index": 0} ] ]
+      "main": [
+        [
+          {
+            "node": "Poll Publish Status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Poll Publish Status": {
-      "main": [ [ {"node": "Check Publish Complete", "type": "main", "index": 0} ] ]
+      "main": [
+        [
+          {
+            "node": "Check Publish Complete",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Check Publish Complete": {
       "main": [
-        [ {"node": "Wait Analytics", "type": "main", "index": 0} ],
-        [ {"node": "Check Publish Failed", "type": "main", "index": 0} ]
+        [
+          {
+            "node": "Wait Analytics",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Check Publish Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
       ]
     },
     "Check Publish Failed": {
       "main": [
-        [ {"node": "Error Handler", "type": "main", "index": 0} ],
-        [ {"node": "Check Publish Timeout", "type": "main", "index": 0} ]
+        [
+          {
+            "node": "Publish Failed",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Check Publish Timeout",
+            "type": "main",
+            "index": 0
+          }
+        ]
       ]
     },
     "Check Publish Timeout": {
       "main": [
-        [ {"node": "Respond Publish Timeout", "type": "main", "index": 0} ],
-        [ {"node": "Wait Publish", "type": "main", "index": 0} ]
+        [
+          {
+            "node": "Publish Timed Out",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Wait Publish",
+            "type": "main",
+            "index": 0
+          }
+        ]
       ]
     },
     "Wait Analytics": {
-      "main": [ [ {"node": "Trigger Analytics", "type": "main", "index": 0} ] ]
+      "main": [
+        [
+          {
+            "node": "Trigger Analytics",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Trigger Analytics": {
-      "main": [ [ {"node": "Poll Analytics Availability", "type": "main", "index": 0} ] ]
+      "main": [
+        [
+          {
+            "node": "Poll Analytics Availability",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Poll Analytics Availability": {
-      "main": [ [ {"node": "Check Actual Analytics", "type": "main", "index": 0} ] ]
+      "main": [
+        [
+          {
+            "node": "Check Actual Analytics",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Check Actual Analytics": {
       "main": [
-        [ {"node": "Trigger Learning", "type": "main", "index": 0} ],
-        [ {"node": "Check Analytics Timeout", "type": "main", "index": 0} ]
+        [
+          {
+            "node": "Trigger Learning",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Check Analytics Timeout",
+            "type": "main",
+            "index": 0
+          }
+        ]
       ]
     },
     "Check Analytics Timeout": {
       "main": [
-        [ {"node": "Respond Analytics Pending", "type": "main", "index": 0} ],
-        [ {"node": "Wait Analytics Retry", "type": "main", "index": 0} ]
+        [
+          {
+            "node": "Analytics Still Pending",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Wait Analytics Retry",
+            "type": "main",
+            "index": 0
+          }
+        ]
       ]
     },
     "Wait Analytics Retry": {
-      "main": [ [ {"node": "Trigger Analytics", "type": "main", "index": 0} ] ]
+      "main": [
+        [
+          {
+            "node": "Trigger Analytics",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Trigger Learning": {
-      "main": [ [ {"node": "Respond Learning Pending", "type": "main", "index": 0} ] ]
+      "main": [
+        [
+          {
+            "node": "Pipeline Complete",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     }
   },
   "settings": {
-    "executionOrder": "v1"
-  }
+    "executionOrder": "v1",
+    "timezone": "UTC",
+    "errorWorkflow": "nexmarket-error-handler"
+  },
+  "pinData": {},
+  "tags": []
 }

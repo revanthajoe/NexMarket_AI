@@ -1,90 +1,200 @@
-version: "3.9"
+# Production-style stack: postgres, migrate (one-shot), backend (API), worker, n8n, frontend.
+#
+#   cp docker/.env.example docker/.env      # then fill it in (docker/.env is git-ignored)
+#   docker compose -f docker/docker-compose.yml --env-file docker/.env up -d --build
+#
+# Development (hot reload, Postgres on 127.0.0.1):  add  -f docker/docker-compose.dev.yml
+# NVIDIA GPU (SDXL / Qwen in the container):         add  -f docker/docker-compose.gpu.yml
+
+x-backend-environment: &backend-environment
+  DATABASE_URL: postgresql+asyncpg://nexmarket:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/nexmarket_db
+  SYNC_DATABASE_URL: postgresql://nexmarket:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/nexmarket_db
+  AI_TEXT_PROVIDER: ${AI_TEXT_PROVIDER:-local}
+  N8N_WEBHOOK_BASE: http://n8n:5678/webhook
+  # Instagram/Facebook/WhatsApp fetch posted media server-side, so this must be
+  # a publicly reachable URL (a domain in front of this container, or an ngrok
+  # tunnel during testing). A Docker-internal name like http://backend:8000 is
+  # NOT reachable from Meta's servers. Leave unset to fall back to
+  # STATIC_BASE_URL for local/mock-only use. Telegram is exempt.
+  PUBLIC_MEDIA_BASE_URL: ${PUBLIC_MEDIA_BASE_URL:-}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+
+# BACKEND_ENV_FILE lets a deployment point at its own file instead of the developer's
+# backend/.env (which may contain live social tokens).
+x-backend-env-file: &backend-env-file
+  - ${BACKEND_ENV_FILE:-../backend/.env}
 
 services:
-  # ── PostgreSQL ─────────────────────────────────────────────────────────────
+  # ── PostgreSQL (internal network only; the dev override publishes it on localhost)
   postgres:
     image: postgres:16-alpine
     container_name: nexmarket_postgres
     environment:
       POSTGRES_USER: nexmarket
-      POSTGRES_PASSWORD: nexmarket
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
       POSTGRES_DB: nexmarket_db
-    ports:
-      - "5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U nexmarket"]
+      test: ["CMD-SHELL", "pg_isready -U nexmarket -d nexmarket_db"]
       interval: 10s
       timeout: 5s
       retries: 5
 
-  # ── Backend (FastAPI) ──────────────────────────────────────────────────────
-  backend:
-    build:
-      context: ../backend
-      dockerfile: Dockerfile
-    container_name: nexmarket_backend
-    env_file: ../backend/.env
-    ports:
-      - "8000:8000"
-    volumes:
-      - ../backend:/app
-      - poster_assets:/app/assets/posters
+  # ── Schema migrations (runs once, then exits) ──────────────────────────────
+  # PostgreSQL is only ever migrated here; the API auto-migrates SQLite (dev) only.
+  migrate:
+    image: nexmarket-backend:${NEXMARKET_TAG:-local}
+    pull_policy: never
+    container_name: nexmarket_migrate
+    env_file: *backend-env-file
+    environment: *backend-environment
+    command: alembic upgrade head
     depends_on:
       postgres:
         condition: service_healthy
-    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
-    environment:
-      - DATABASE_URL=postgresql+asyncpg://nexmarket:nexmarket@postgres:5432/nexmarket_db
-      - SYNC_DATABASE_URL=postgresql://nexmarket:nexmarket@postgres:5432/nexmarket_db
-      - AI_TEXT_PROVIDER=${AI_TEXT_PROVIDER:-local}
-      - N8N_WEBHOOK_BASE=http://n8n:5678/webhook
-      # Instagram/Facebook/WhatsApp fetch posted media server-side, so this
-      # must be a publicly reachable URL (e.g. a domain in front of this
-      # container, or an ngrok tunnel during testing) — a Docker-internal
-      # service name like http://backend:8000 is NOT reachable from Meta's
-      # servers and will not work. Leave unset to fall back to
-      # STATIC_BASE_URL for local/mock-only use. Telegram is exempt (direct
-      # byte upload) and unaffected either way.
-      - PUBLIC_MEDIA_BASE_URL=${PUBLIC_MEDIA_BASE_URL:-}
+      backend-image:
+        condition: service_completed_successfully
+    restart: "no"
 
-  # ── n8n ───────────────────────────────────────────────────────────────────
-  n8n:
-    image: docker.n8n.io/n8nio/n8n:latest
-    container_name: nexmarket_n8n
+  # ── Builds the shared backend image (exits immediately) ────────────────────
+  backend-image:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+      args:
+        # CPU wheels by default (small). GPU: use docker-compose.gpu.yml.
+        TORCH_INDEX_URL: ${TORCH_INDEX_URL:-https://download.pytorch.org/whl/cpu}
+    image: nexmarket-backend:${NEXMARKET_TAG:-local}
+    container_name: nexmarket_backend_image
+    command: ["true"]
+    restart: "no"
+
+  # ── Backend API (FastAPI) ──────────────────────────────────────────────────
+  # Background loops (scheduler, metrics sync, Telegram polling) run in the
+  # separate `worker` service, not in this process.
+  backend:
+    image: nexmarket-backend:${NEXMARKET_TAG:-local}
+    pull_policy: never
+    container_name: nexmarket_backend
+    env_file: *backend-env-file
     ports:
-      - "5678:5678"
+      - "8000:8000"
+    volumes:
+      - poster_assets:/app/assets/posters
+      - ml_data:/app/ml
+      - hf_cache:/root/.cache/huggingface
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000
     environment:
-      - N8N_BASIC_AUTH_ACTIVE=true
-      - N8N_BASIC_AUTH_USER=admin
-      - N8N_BASIC_AUTH_PASSWORD=${N8N_BASIC_AUTH_PASSWORD:?Set N8N_BASIC_AUTH_PASSWORD in the environment}
-      - N8N_HOST=localhost
-      - N8N_PORT=5678
-      - N8N_PROTOCOL=http
-      - WEBHOOK_URL=http://localhost:5678
-      - GENERIC_TIMEZONE=Asia/Kolkata
+      <<: *backend-environment
+      WORKER_IN_PROCESS: "false"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5).status == 200 else 1)"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 90s
+
+  # ── Background worker (same image, no HTTP port) ───────────────────────────
+  # Run exactly one replica. Telegram long-polling is additionally guarded by a
+  # database lease, so even a second worker cannot poll at the same time.
+  worker:
+    image: nexmarket-backend:${NEXMARKET_TAG:-local}
+    pull_policy: never
+    container_name: nexmarket_worker
+    env_file: *backend-env-file
+    volumes:
+      - poster_assets:/app/assets/posters
+      - ml_data:/app/ml
+    depends_on:
+      backend:
+        condition: service_healthy
+    command: python -m app.worker
+    environment:
+      <<: *backend-environment
+      WORKER_IN_PROCESS: "false"
+    restart: unless-stopped
+
+  # ── n8n (provisioned on every start by n8n/provision/provision.mjs) ─────────
+  # Imports one credential (X-N8N-API-Key = N8N_API_KEY) and the five NexMarket
+  # workflows, publishes them, then starts n8n. n8n 2.x ignores N8N_BASIC_AUTH_*:
+  # the editor is protected by the owner account created on first visit, so the
+  # port is bound to localhost only. The webhooks require the n8n key.
+  n8n:
+    image: docker.n8n.io/n8nio/n8n:${N8N_VERSION:?Set N8N_VERSION (e.g. 2.49.8)}
+    container_name: nexmarket_n8n
+    entrypoint: ["tini", "--", "node", "/opt/nexmarket/provision/provision.mjs"]
+    ports:
+      - "127.0.0.1:5678:5678"
+    environment:
+      - N8N_ENCRYPTION_KEY=${N8N_ENCRYPTION_KEY:?Set N8N_ENCRYPTION_KEY (32+ random chars; never change it)}
+      - N8N_API_KEY=${N8N_API_KEY:?Set N8N_API_KEY (must match the backend N8N_API_KEY)}
       - NEXMARKET_BACKEND_URL=http://backend:8000
+      - NEXMARKET_NOTIFY_WEBHOOK_URL=${NEXMARKET_NOTIFY_WEBHOOK_URL:-}
+      # Optional: create the n8n owner account on first start (otherwise the first visitor claims it).
+      - N8N_OWNER_EMAIL=${N8N_OWNER_EMAIL:-}
+      - N8N_OWNER_PASSWORD=${N8N_OWNER_PASSWORD:-}
+      - N8N_HOST=${N8N_HOST:-localhost}
+      - N8N_PORT=5678
+      - N8N_PROTOCOL=${N8N_PROTOCOL:-http}
+      - WEBHOOK_URL=${N8N_WEBHOOK_URL:-http://localhost:5678}
+      - GENERIC_TIMEZONE=${GENERIC_TIMEZONE:-Asia/Kolkata}
+      - N8N_DIAGNOSTICS_ENABLED=false
+      - N8N_VERSION_NOTIFICATIONS_ENABLED=false
+      - N8N_SECURE_COOKIE=${N8N_SECURE_COOKIE:-false}
     volumes:
       - n8n_data:/home/node/.n8n
-      - ../n8n/workflows:/home/node/.n8n/workflows:ro
+      - ../n8n:/opt/nexmarket:ro
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:5678/healthz || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 120s
+    restart: unless-stopped
 
   # ── Frontend (Next.js) ─────────────────────────────────────────────────────
   frontend:
     build:
       context: ../frontend
       dockerfile: Dockerfile
+      args:
+        # Browser calls the same-origin proxy; the Next server forwards to the
+        # backend and injects APP_API_KEY (never exposed to the browser).
+        NEXT_PUBLIC_API_URL: /api/backend
+        NEXT_PUBLIC_MEDIA_ORIGIN: ${NEXT_PUBLIC_MEDIA_ORIGIN:-http://localhost:8000}
+        BACKEND_API_URL: http://backend:8000
     container_name: nexmarket_frontend
     ports:
       - "3000:3000"
     environment:
-      - NEXT_PUBLIC_API_URL=http://localhost:8000/api/v1
+      - APP_API_KEY=${APP_API_KEY:?Set APP_API_KEY (must match the backend APP_API_KEY)}
+      - ADMIN_USERNAME=${ADMIN_USERNAME:?Set ADMIN_USERNAME}
+      - ADMIN_PASSWORD_HASH=${ADMIN_PASSWORD_HASH:?Set ADMIN_PASSWORD_HASH (see frontend/scripts/hash-password.mjs)}
+      - SESSION_SECRET=${SESSION_SECRET:?Set SESSION_SECRET (32+ random characters)}
+      # The login route calls the backend at runtime for the persistent lockout.
+      - BACKEND_API_URL=http://backend:8000
+      - TRUSTED_PROXY_COUNT=${TRUSTED_PROXY_COUNT:-0}
+      - SESSION_COOKIE_SECURE=${SESSION_COOKIE_SECURE:-auto}
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/login"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
 
 volumes:
   postgres_data:
   poster_assets:
   n8n_data:
+  ml_data:
+  hf_cache:
