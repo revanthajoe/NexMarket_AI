@@ -59,10 +59,9 @@ export async function middleware(request: NextRequest) {
   );
   if (!session) {
     if (isApi) return NextResponse.json({ detail: "Not authenticated" }, { status: 401 });
-    // Build the redirect from the host the BROWSER used (Host / X-Forwarded-*), not from
-    // request.url: behind Docker or a proxy that can be an internal name such as 0.0.0.0 or
-    // localhost, and a cookie set on one host is never sent to another.
-    const host = request.headers.get("x-forwarded-host") ?? request.headers.get("host");
+    // Next may fill X-Forwarded-Host from its listening address in development.
+    // Use Host first so a loopback request never changes origins during login.
+    const host = request.headers.get("host") ?? request.headers.get("x-forwarded-host");
     const proto = request.headers.get("x-forwarded-proto") ?? request.nextUrl.protocol.replace(":", "");
     const login = new URL("/login", host ? `${proto}://${host}` : request.url);
     if (pathname !== "/") login.searchParams.set("next", `${pathname}${search}`);

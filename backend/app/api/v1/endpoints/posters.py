@@ -9,11 +9,13 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ai.gpu_guard import GpuBusyError
 from app.core.config import settings
 from app.core.security import require_app_api_key, require_app_or_n8n_access
 from app.db.session import get_db
 from app.models.models import Campaign, ModelVersion, Poster, PosterEvaluation, PosterFeedback
 from app.schemas.schemas import PosterEvaluationRead, PosterFeedbackCreate, PosterFeedbackRead, PosterGenerateRequest, PosterRead
+from app.services.ai.evaluation_store import persist_generator_evaluation
 from app.services.ai.poster_evaluator import poster_evaluator
 from app.services.ai.poster_generator import poster_generator
 from app.services.model_metadata import active_model_version_id
@@ -100,11 +102,25 @@ async def generate_posters(
             # later failure cannot roll back posters already generated.
             await db.commit()
             await db.refresh(poster)
+            # The generator already evaluated this poster (full campaign context): store it now so no
+            # later step has to run the vision model on it again.
+            await persist_generator_evaluation(db, poster)
             results.append(poster)
             logger.info(
                 "poster_generate_saved poster_id=%s url=%s",
                 poster.id, poster.image_url,
             )
+        except GpuBusyError:
+            # A busy GPU is retryable, not a generation failure: answer 503 + Retry-After (global
+            # handler in app/main.py) instead of 500. Nothing was written for this variation, so no
+            # rollback — a rollback would expire the posters already saved in `results`.
+            logger.warning(
+                "poster_generate_gpu_busy campaign_id=%s variation=%d saved=%d",
+                payload.campaign_id, i, len(results),
+            )
+            if results:
+                break           # keep what was already generated and committed
+            raise
         except Exception as exc:
             logger.error(
                 "poster_generate_error campaign_id=%s variation=%d error=%s",
@@ -148,13 +164,14 @@ async def evaluate_poster(
     logger.info("poster_evaluate_start poster_id=%s url=%s", poster_id, poster.image_url)
 
     try:
-        if poster.metadata_ and "evaluation" in poster.metadata_:
-            logger.info("poster_evaluate using cached evaluation from metadata")
-            normalized = poster.metadata_["evaluation"]
-        else:
-            # poster_evaluator.evaluate() already calls normalize() internally;
-            # the returned dict is the flat, schema-ready structure — do NOT re-normalize.
-            normalized = await poster_evaluator.evaluate(poster.image_url)
+        # An explicit request always runs a fresh, bounded evaluation. The generator's earlier result
+        # (possibly an unscored fallback) is already stored as a row and is never replayed as if it
+        # were this request's answer.
+        # poster_evaluator.evaluate() already calls normalize() internally;
+        # the returned dict is the flat, schema-ready structure — do NOT re-normalize.
+        normalized = await poster_evaluator.evaluate(poster.image_url)
+    except GpuBusyError:
+        raise  # 503 + Retry-After via the global handler, not a 500
     except Exception as exc:
         logger.error(
             "poster_evaluate_error poster_id=%s error=%s", poster_id, exc, exc_info=True
@@ -288,6 +305,8 @@ async def regenerate_poster(
             sdxl_model_version_id=sdxl_model_version_id,
             sdxl_lora_path=sdxl_lora_path,
         )
+    except GpuBusyError:
+        raise  # 503 + Retry-After via the global handler, not a 500
     except Exception as exc:
         logger.error("poster_regenerate_error poster_id=%s error=%s", poster_id, exc, exc_info=True)
         raise HTTPException(status_code=500, detail="Poster regeneration failed. See server logs for details.")
@@ -317,7 +336,12 @@ async def regenerate_poster(
     await db.refresh(regenerated)
 
     try:
-        normalized = await poster_evaluator.evaluate(regenerated.image_url)
+        # The generator already evaluated the new poster; do not run the vision model on it again.
+        gen_eval = (gen.get("metadata_") or {}).get("evaluation")
+        if isinstance(gen_eval, dict) and "overall_score" in gen_eval and "readability_score" in gen_eval:
+            normalized = gen_eval
+        else:
+            normalized = await poster_evaluator.evaluate(regenerated.image_url)
         model_version_id = None
         if normalized.get("source_type") == "PREDICTED":
             candidate = active_model_version_id(db, "qwen_vl")
@@ -353,6 +377,12 @@ async def regenerate_poster(
         await db.refresh(regenerated)
         logger.info("poster_regenerated poster_id=%s new_version=%s", source.id, regenerated.version)
         return regenerated
+    except GpuBusyError:
+        # The regenerated row is only flushed, so roll it back; the image already written to disk is
+        # orphaned (known limitation, see the Phase 1 report F7). Answer 503 + Retry-After.
+        await db.rollback()      # expires `source`; use the path parameter, not source.id, from here on
+        logger.warning("poster_regenerate_gpu_busy_during_evaluation poster_id=%s", poster_id)
+        raise
     except Exception as exc:
         logger.error("poster_regenerate_eval_error poster_id=%s error=%s", source.id, exc, exc_info=True)
         await db.rollback()

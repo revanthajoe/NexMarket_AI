@@ -5,56 +5,63 @@ import {
   Megaphone, Send, TrendingUp,
   Target, Users, ArrowUpRight, Zap,
 } from "lucide-react";
+import Link from "next/link";
 import { api, DashboardSummary } from "@/lib/api";
 
 const STAT_CONFIG = [
   {
     key: "total_campaigns" as const,
+    href: "/campaign",
     label: "Total Campaigns",
     icon: Megaphone,
-    color: { bg: "bg-blue-50", icon: "text-blue-600", value: "text-slate-900", border: "border-l-blue-500" },
+    color: { bg: "bg-primary-soft", icon: "text-primary-text", value: "text-ink", border: "border-l-line" },
     format: (v: number) => v.toString(),
   },
   {
     key: "active_campaigns" as const,
+    href: "/campaign",
     label: "Active Campaigns",
     icon: Zap,
-    color: { bg: "bg-emerald-50", icon: "text-emerald-600", value: "text-slate-900", border: "border-l-emerald-500" },
+    color: { bg: "bg-success-soft", icon: "text-success", value: "text-ink", border: "border-l-line" },
     format: (v: number) => v.toString(),
   },
   {
     key: "successful_posts" as const,
+    href: "/posting",
     label: "Posts Published",
     icon: Send,
-    color: { bg: "bg-cyan-50", icon: "text-cyan-600", value: "text-slate-900", border: "border-l-cyan-500" },
+    color: { bg: "bg-primary-soft", icon: "text-primary-text", value: "text-ink", border: "border-l-line" },
     format: (v: number) => v.toString(),
   },
   {
     key: "avg_engagement_rate" as const,
+    href: "/analytics",
     label: "Avg Engagement",
     icon: TrendingUp,
-    color: { bg: "bg-amber-50", icon: "text-amber-600", value: "text-slate-900", border: "border-l-amber-500" },
+    color: { bg: "bg-primary-soft", icon: "text-primary-text", value: "text-ink", border: "border-l-line" },
     format: (v: number) => `${v}%`,
   },
   {
     key: "total_leads" as const,
+    href: "/leads",
     label: "Total Leads",
     icon: Users,
-    color: { bg: "bg-violet-50", icon: "text-violet-600", value: "text-slate-900", border: "border-l-violet-500" },
+    color: { bg: "bg-primary-soft", icon: "text-primary-text", value: "text-ink", border: "border-l-line" },
     format: (v: number) => v.toString(),
   },
   {
     key: "hot_leads" as const,
-    label: "Hot Leads",
+    href: "/leads",
+    label: "Hot Leads (indicative)",
     icon: Target,
-    color: { bg: "bg-rose-50", icon: "text-rose-600", value: "text-slate-900", border: "border-l-rose-500" },
+    color: { bg: "bg-danger-soft", icon: "text-danger-text", value: "text-ink", border: "border-l-line" },
     format: (v: number) => v.toString(),
   },
 ];
 
 function StatCardSkeleton() {
   return (
-    <div className="bg-white border border-slate-200 rounded-xl p-5 border-l-4 border-l-slate-200">
+    <div className="card p-5">
       <div className="flex items-start justify-between mb-4">
         <div className="w-9 h-9 rounded-lg shimmer" />
         <div className="w-4 h-4 rounded shimmer" />
@@ -71,7 +78,9 @@ function StatCard({
   sub,
   icon: Icon,
   color,
+  href,
 }: {
+  href: string;
   label: string;
   value: string;
   sub?: string;
@@ -79,20 +88,21 @@ function StatCard({
   color: { bg: string; icon: string; value: string; border: string };
 }) {
   return (
-    <div
-      className={`bg-white border border-slate-200 rounded-xl p-5 border-l-4 ${color.border}
-                  hover:-translate-y-0.5 hover:shadow-card-hover transition-all duration-150`}
+    <Link
+      href={href}
+      aria-label={`${label}: ${value}. Open details`}
+      className="card block p-5 hover:shadow-card-hover hover:border-primary/40 transition-shadow duration-150 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary"
     >
       <div className="flex items-start justify-between mb-3">
         <div className={`w-9 h-9 rounded-lg ${color.bg} flex items-center justify-center`}>
           <Icon size={16} className={color.icon} />
         </div>
-        <ArrowUpRight size={13} className="text-slate-300" />
+        <ArrowUpRight size={13} className="text-slate-400" aria-hidden="true" />
       </div>
       <p className={`text-2xl font-bold tracking-tight ${color.value}`}>{value}</p>
       <p className="text-sm text-slate-500 mt-1">{label}</p>
       {sub && <p className="text-xs text-slate-400 mt-0.5">{sub}</p>}
-    </div>
+    </Link>
   );
 }
 
@@ -135,6 +145,7 @@ export function DashboardStats() {
           value={cfg.format(summary[cfg.key] as number)}
           sub={cfg.key === "successful_posts" ? `${summary.total_posts} total posts` : undefined}
           icon={cfg.icon}
+          href={cfg.href}
           color={cfg.color}
         />
       ))}

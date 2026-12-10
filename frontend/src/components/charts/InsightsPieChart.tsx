@@ -1,18 +1,20 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { theme as base, useThemeColors } from "@/lib/theme";
 import { PieChart, Pie, Cell, ResponsiveContainer, Tooltip } from "recharts";
 import { api, DashboardSummary } from "@/lib/api";
 
 const SLICES = [
-  { key: "sentiment_positive", name: "Positive Mention", color: "#10b981" },
-  { key: "sentiment_neutral",  name: "Neutral Mention",  color: "#f59e0b" },
-  { key: "sentiment_negative", name: "Negative Mention", color: "#ef4444" },
+  { key: "sentiment_positive", name: "Positive Mention", color: base.success },
+  { key: "sentiment_neutral",  name: "Neutral Mention",  color: base.warning },
+  { key: "sentiment_negative", name: "Negative Mention", color: base.danger },
 ] as const;
 
 /** Sentiment mix of every comment that has been analysed, as stored labels —
  *  the caller renders no numbers until at least one comment exists. */
 export function InsightsPieChart() {
+  const theme = useThemeColors();
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
   const [failed, setFailed] = useState(false);
 
@@ -69,8 +71,8 @@ export function InsightsPieChart() {
               ))}
             </Pie>
             <Tooltip
-              contentStyle={{ borderRadius: '8px', border: 'none', boxShadow: '0 4px 6px -1px rgb(0 0 0 / 0.1)' }}
-              itemStyle={{ color: '#1e293b', fontWeight: 600, fontSize: '14px' }}
+              contentStyle={{ borderRadius: '8px', border: `1px solid ${theme.line}`, boxShadow: 'none' }}
+              itemStyle={{ color: theme.ink, fontWeight: 600, fontSize: '14px' }}
             />
           </PieChart>
         </ResponsiveContainer>

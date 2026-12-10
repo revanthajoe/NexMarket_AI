@@ -7,7 +7,7 @@
  *
  * What it does, in order:
  *   1. Renders the workflow templates in NEXMARKET_WORKFLOWS_DIR, replacing the fixed
- *      placeholders __BACKEND_URL__ and __NOTIFY_WEBHOOK_URL__. Values are baked in at import
+ *      placeholders __BACKEND_URL__, __NOTIFY_WEBHOOK_URL__ and __TIMEZONE__. Values are baked in at import
  *      time on purpose: n8n 2.x blocks $env in expressions, and a workflow should not be able
  *      to read the server's environment.
  *   2. Builds ONE credential (Header Auth: X-N8N-API-Key) from N8N_API_KEY. The webhook trigger
@@ -36,15 +36,16 @@ import { fileURLToPath } from "node:url";
 const here = path.dirname(fileURLToPath(import.meta.url));
 
 export const CREDENTIAL_ID = "nexmarket-backend-key";
-export const KNOWN_PLACEHOLDERS = ["__BACKEND_URL__", "__NOTIFY_WEBHOOK_URL__"];
+export const KNOWN_PLACEHOLDERS = ["__BACKEND_URL__", "__NOTIFY_WEBHOOK_URL__", "__TIMEZONE__"];
 
 const jsonEscape = (value) => JSON.stringify(value).slice(1, -1);
 
 /** Pure: workflow template text + settings -> rendered workflow text. Throws on leftovers. */
-export function renderWorkflow(text, { backendUrl, notifyWebhookUrl }, label = "workflow") {
+export function renderWorkflow(text, { backendUrl, notifyWebhookUrl, timezone }, label = "workflow") {
   let out = text
     .replaceAll("__BACKEND_URL__", jsonEscape(backendUrl.replace(/\/+$/, "")))
-    .replaceAll("__NOTIFY_WEBHOOK_URL__", jsonEscape(notifyWebhookUrl ?? ""));
+    .replaceAll("__NOTIFY_WEBHOOK_URL__", jsonEscape(notifyWebhookUrl ?? ""))
+    .replaceAll("__TIMEZONE__", jsonEscape(timezone || "Asia/Kolkata"));
   const left = out.match(/__[A-Z][A-Z0-9_]*__/g);
   if (left) throw new Error(`${label}: unreplaced placeholder(s) ${[...new Set(left)].join(", ")}`);
   JSON.parse(out); // the rendered text must still be valid JSON
@@ -69,6 +70,8 @@ export function render({ workflowsDir, outDir, env }) {
   const settings = {
     backendUrl: env.NEXMARKET_BACKEND_URL || "http://backend:8000",
     notifyWebhookUrl: env.NEXMARKET_NOTIFY_WEBHOOK_URL || "",
+    // Schedules ("daily 08:00") and report dates are local business time, not UTC.
+    timezone: env.NEXMARKET_TIMEZONE || env.GENERIC_TIMEZONE || "Asia/Kolkata",
   };
   const files = readdirSync(workflowsDir).filter((f) => f.endsWith(".json")).sort();
   if (!files.length) throw new Error(`no workflow templates found in ${workflowsDir}`);

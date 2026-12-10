@@ -1,5 +1,14 @@
 # NexMarket AI — Project Status Review & Improvement Plan
 
+## Implementation follow-up (9 Dec 2026)
+
+The plan below is retained as project history. Since its earlier checklist was written, the
+publishing, analytics, pipeline, scheduling, tracking, model-provenance, and campaign UI gaps have
+been implemented. Current verification and the remaining limitations are summarized in
+[`report.md`](report.md). In particular, the backend, frontend, PostgreSQL, and disposable n8n
+checks now pass; available lead outcomes and actual engagement history are still too sparse to
+validate lead or forecast models for decisions, and real social-provider posting remains untested.
+
 ## Context
 
 The user asked for an analysis of the existing NexMarket AI codebase against `project.md` (the spec): what's already working, what needs fixing, and what improvements are needed to reach a "complete" project as defined in the spec's completion checklist (section 17). A full codebase exploration was performed (backend, frontend, n8n, ML artifacts, DB schema, tests, docs) and compared module-by-module against the spec's 11 core modules.

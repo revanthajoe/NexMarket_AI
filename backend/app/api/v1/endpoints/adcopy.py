@@ -55,6 +55,7 @@ async def generate_ad_copy(
             cta_variants=data.get("cta_variants", []),
             hashtags=data.get("hashtags", []),
             tone=payload.tone,
+            language=language,
             fallback=is_fallback,
             source_type="FALLBACK" if is_fallback else "PREDICTED",
             source_system="template" if is_fallback else "local_qwen",

@@ -7,8 +7,9 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta
 from typing import Optional
+from urllib.parse import urlsplit
 
-from sqlalchemy import func, select, update
+from sqlalchemy import case, func, select, text as sql_text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -17,12 +18,16 @@ from app.models.models import (
     AdCopy,
     AnalyticsEvent,
     Campaign,
+    CreativeApproval,
     Poster,
     PostLog,
     SentimentResult,
     SocialComment,
     SocialPost,
 )
+from app.services.analytics_events import record_post_metrics
+from app.services.posting.safety import live_publish_block_reason, sanitize_caption
+from app.services.posting.meta import PUBLIC_URL_PLATFORMS, account_status, preflight_error, public_image_url
 from app.services.posting.adapters import (
     FacebookAdapter,
     InstagramAdapter,
@@ -64,6 +69,42 @@ def _credentials_present(platform: str) -> bool:
     return False
 
 
+LIVE_DISABLED_MESSAGE = (
+    "Live publishing is disabled on this server (LIVE_PUBLISHING_ENABLED=false), "
+    "so nothing was sent. Enable it in the server configuration to publish for real."
+)
+AUTO_PUBLISH_DISABLED_MESSAGE = (
+    "Unattended live publishing is disabled on this server (AUTO_PUBLISH_LIVE=false), "
+    "so the pipeline did not publish. Publish manually, or enable it in the server configuration."
+)
+
+
+def live_publishing_blocked() -> Optional[str]:
+    """Why a publish must not happen at all right now, or None.
+
+    Only SOCIAL_MODE=live is gated; mock mode never sends anything real. This is the
+    server-side control: callers (endpoints, worker, pipeline) must not rely on a UI dialog.
+    """
+    if settings.SOCIAL_MODE == "live" and not settings.LIVE_PUBLISHING_ENABLED:
+        return LIVE_DISABLED_MESSAGE
+    return None
+
+
+def unattended_publishing_blocked() -> Optional[str]:
+    """Same for the unattended n8n pipeline, which additionally needs AUTO_PUBLISH_LIVE."""
+    blocked = live_publishing_blocked()
+    if blocked:
+        return blocked
+    if settings.SOCIAL_MODE == "live" and not settings.AUTO_PUBLISH_LIVE:
+        return AUTO_PUBLISH_DISABLED_MESSAGE
+    return None
+
+
+# A row in one of these states may be (re)claimed for sending. `posted` and `posting` rows are never
+# re-sent, and a failed row whose delivery is unconfirmed needs an explicit, acknowledged retry.
+CLAIMABLE_STATUSES = ("failed", "pending", "scheduled")
+
+
 def available_platforms() -> list[str]:
     """Return publish targets usable in the current live or mock mode."""
     if settings.SOCIAL_MODE != "live":
@@ -94,36 +135,108 @@ def _get_adapter(platform: str) -> SocialPlatformAdapter:
     return MockAdapter(platform)
 
 
-async def resolve_post_text(
-    db: AsyncSession, campaign_id: str, ad_copy_id: Optional[str] = None
-) -> str:
-    """Body text for a post: the linked ad copy, else a campaign fallback line."""
+# Per-platform caption ceilings. Telegram's photo caption limit (1024) is the binding one there; the
+# adapters still truncate defensively, but composing within the limit keeps the CTA and hashtags.
+_CAPTION_LIMITS = {"telegram": 1024, "whatsapp": 1024, "instagram": 2200, "facebook": 5000}
+
+
+def compose_post_caption(ad: AdCopy, platform: Optional[str] = None) -> str:
+    """The full post text for an ad copy: headline, body, call to action and hashtags.
+
+    Sending only `ad.body` dropped the headline, CTA and hashtags the copywriter produced.
+    The body is shortened first when the caption would exceed the platform limit, so the
+    headline, CTA and hashtags survive.
+    """
+    headline = " ".join((ad.headline or "").split())
+    body = (ad.body or "").strip()
+    ctas = [c for c in (ad.cta_variants or []) if isinstance(c, str) and c.strip()]
+    cta = ctas[0].strip() if ctas else ""
+    tags = []
+    for tag in ad.hashtags or []:
+        if isinstance(tag, str) and tag.strip():
+            tag = tag.strip().replace(" ", "")
+            tags.append(tag if tag.startswith("#") else f"#{tag}")
+    # The body often already ends with the hashtags; do not print them twice.
+    tag_line = " ".join(t for t in tags if t not in body)
+    tail = "\n\n".join(part for part in (cta, tag_line) if part)
+
+    limit = _CAPTION_LIMITS.get(platform or "", 2200)
+    head = f"{headline}\n\n" if headline and headline not in body else ""
+    room = limit - len(head) - (len(tail) + 2 if tail else 0)
+    if len(body) > room:
+        body = body[: max(room - 1, 0)].rstrip() + "…"
+    return "\n\n".join(part for part in (head.strip(), body, tail) if part)[:limit]
+
+
+async def _select_ad_copy(db, campaign_id, platform, ad_copy_id=None):
     if ad_copy_id:
         ad = await db.get(AdCopy, ad_copy_id)
-        if ad:
-            return ad.body
+        if ad and ad.campaign_id == campaign_id:
+            return ad
+        raise ValueError("Ad copy must belong to this campaign")
+    return await db.scalar(select(AdCopy).where(AdCopy.campaign_id == campaign_id).order_by(
+        AdCopy.fallback.asc(), case((AdCopy.platform == platform, 0), else_=1),
+        AdCopy.created_at.desc(), AdCopy.id.desc(),
+    ).limit(1))
+
+
+async def _select_poster(db, campaign_id, poster_id=None):
+    if poster_id:
+        poster = await db.get(Poster, poster_id)
+        if poster and poster.campaign_id == campaign_id:
+            return poster
+        raise ValueError("Poster must belong to this campaign")
+    return await db.scalar(select(Poster).where(
+        Poster.campaign_id == campaign_id,
+    ).order_by(Poster.created_at.desc(), Poster.version.desc(), Poster.id.desc()).limit(1))
+
+
+async def select_post_creative(db, campaign_id, platform, ad_copy_id=None, poster_id=None):
+    return (
+        await _select_ad_copy(db, campaign_id, platform, ad_copy_id),
+        await _select_poster(db, campaign_id, poster_id),
+    )
+
+
+async def creative_is_approved(db, platform, ad_copy_id, poster_id):
+    if not ad_copy_id or not poster_id:
+        return False
+    return (await db.scalar(select(CreativeApproval.id).where(
+        CreativeApproval.platform == platform,
+        CreativeApproval.ad_copy_id == ad_copy_id,
+        CreativeApproval.poster_id == poster_id,
+    ))) is not None
+
+
+async def resolve_post_text(
+    db: AsyncSession,
+    campaign_id: str,
+    ad_copy_id: Optional[str] = None,
+    platform: Optional[str] = None,
+) -> str:
+    """Prefer the stored caption, then the best available copy for the platform."""
+    ad = await _select_ad_copy(db, campaign_id, platform, ad_copy_id)
+    if ad:
+        return compose_post_caption(ad, platform)
+
     campaign = await db.get(Campaign, campaign_id)
     if not campaign:
         return ""
     return f"{campaign.product_name} — {campaign.offer}"
 
 
-async def resolve_post_image(db: AsyncSession, poster_id: Optional[str] = None) -> Optional[str]:
-    if poster_id:
-        poster = await db.get(Poster, poster_id)
-        if poster:
-            return poster.image_url
-    return None
+async def resolve_post_image(
+    db: AsyncSession, poster_id: Optional[str] = None, campaign_id: Optional[str] = None
+) -> Optional[str]:
+    """Use the stored poster, or choose the campaign's current poster for legacy rows."""
+    if not campaign_id:
+        poster = await db.get(Poster, poster_id) if poster_id else None
+    else:
+        poster = await _select_poster(db, campaign_id, poster_id)
+    return poster.image_url if poster else None
 
 
-# ── Ambiguous delivery ────────────────────────────────────────────────────────
-# After an ambiguous failure (e.g. a timeout while reading the platform's answer)
-# the platform may already have published the post. We reconcile where the
-# platform offers a lookup; otherwise we STOP retrying and record the post as
-# "unconfirmed" so nothing re-sends it without a person acknowledging the risk.
-# No platform here guarantees exactly-once publishing, and this code does not
-# claim it: Telegram, WhatsApp and Facebook have no idempotency key, and Meta's
-# docs do not say what a repeated media_publish on one container does.
+# A platform timeout can leave a post delivered even when its acknowledgement was lost.
 DELIVERY_UNCONFIRMED = "unconfirmed"
 UNCONFIRMED_NOTE = (
     "Delivery unconfirmed: the platform may already have published this post. "
@@ -210,7 +323,64 @@ class SocialPostingService:
         image_url: Optional[str] = None,
     ) -> SocialPost:
         """Post immediately with retry logic."""
+        # Server-side live gate: the single choke point every real send passes through (publish and
+        # retry endpoints, the scheduled worker, /posting/scheduled/run, the n8n pipeline). Checked
+        # before the adapter is built, and nothing is sent, so this is a definite failure the owner
+        # can retry once the gate is opened — not "delivery unconfirmed".
+        disabled = live_publishing_blocked()
+        if disabled:
+            social_post.status = "failed"
+            social_post.error_message = disabled
+            await self._log(db, social_post.id, "blocked", {"reason": "live_publishing_disabled"})
+            await db.commit()
+            logger.warning("live_publish_disabled post_id=%s platform=%s", social_post.id, social_post.platform)
+            return social_post
+        if settings.SOCIAL_MODE == "live" and social_post.requires_approval and not await creative_is_approved(
+            db, social_post.platform, social_post.ad_copy_id, social_post.poster_id,
+        ):
+            social_post.status = "failed"
+            social_post.error_message = "Approve this poster and caption before automated publishing."
+            await self._log(db, social_post.id, "blocked", {"reason": "creative_not_approved"})
+            return social_post
+        text = sanitize_caption(text)
+        if settings.SOCIAL_MODE == "live":
+            tracking = settings.TRACKING_BASE_URL.rstrip("/")
+            base = urlsplit(tracking)
+            if base.scheme == "https" and base.hostname and not (base.username or base.query or base.fragment):
+                campaign = await db.get(Campaign, social_post.campaign_id)
+                destination = social_post.tracking_destination or (campaign.click_url if campaign else None)
+                link = f"{tracking}/r/{social_post.id}"
+                if destination and sanitize_caption(destination) == destination and sanitize_caption(link) == link:
+                    limit = 1024 if social_post.platform in ("telegram", "whatsapp") else 2200
+                    if len(link) + 2 < limit:
+                        text = f"{text[:limit - len(link) - 2].rstrip()}\n\n{link}".strip()
+                        social_post.tracking_destination = destination
+            # Pre-flight, before any adapter or network call. Instagram, Facebook and WhatsApp download
+            # the image themselves, so a localhost URL can never work; Instagram also has its own caption
+            # and image-shape limits. Nothing was sent, so this is a definite failure (retryable once fixed).
+            problem = None
+            if social_post.platform in PUBLIC_URL_PLATFORMS and image_url:
+                image_url, problem = public_image_url(image_url)
+            if not problem:
+                problem = preflight_error(social_post.platform, text, image_url)
+            if problem:
+                social_post.status = "failed"
+                social_post.error_message = problem
+                await self._log(db, social_post.id, "blocked", {"reason": "preflight"})
+                await db.commit()
+                logger.warning("live_publish_preflight_failed post_id=%s platform=%s", social_post.id, social_post.platform)
+                return social_post
         adapter = _get_adapter(social_post.platform)
+        if settings.SOCIAL_MODE == "live":
+            blocked = await live_publish_block_reason(db, social_post.platform, social_post.id)
+            if blocked:
+                # Nothing was sent, so this is a definite failure the owner can retry later.
+                social_post.status = "failed"
+                social_post.error_message = blocked
+                await self._log(db, social_post.id, "blocked", {"reason": blocked})
+                await db.commit()
+                logger.warning("live_publish_blocked post_id=%s reason=%s", social_post.id, blocked)
+                return social_post
         payload = PostPayload(
             text=text,
             image_url=image_url,
@@ -353,6 +523,133 @@ class SocialPostingService:
             reconciled=reconciled,
         )
 
+    async def _lock_campaign(self, db: AsyncSession, campaign_id: str) -> bool:
+        """Serialise concurrent publishes of one campaign until this transaction commits.
+
+        SQLite has no row locks, but this no-op UPDATE opens a write transaction that holds the single
+        write lock until commit, which has the same effect. Other dialects use SELECT ... FOR UPDATE.
+        Same technique as POST /posting/publish. Returns False when the campaign does not exist.
+        """
+        if db.get_bind().dialect.name == "sqlite":
+            result = await db.execute(
+                sql_text("UPDATE campaigns SET id = id WHERE id = :campaign_id"),
+                {"campaign_id": campaign_id},
+            )
+            return bool(result.rowcount)
+        found = (await db.execute(
+            select(Campaign.id).where(Campaign.id == campaign_id).with_for_update()
+        )).scalar_one_or_none()
+        return found is not None
+
+    async def claim_posts_for_platforms(
+        self,
+        db: AsyncSession,
+        campaign_id: str,
+        platforms: list[str],
+        ad_copy_id: Optional[str] = None,
+        poster_id: Optional[str] = None,
+        scheduled_at: Optional[datetime] = None,
+        requires_approval: bool = False,
+    ) -> tuple[list[SocialPost], list[SocialPost]]:
+        """
+        Return `(rows, claimed)`: one `SocialPost` row per requested platform, and the subset THIS call
+        claimed for sending (status set to `posting`, committed). Only claimed rows may be published.
+
+        Idempotency, enforced here on the server:
+          * the campaign is locked first, so concurrent requests queue and then see each other's rows;
+          * `posted` rows are never touched or re-sent;
+          * `posting` rows (in flight, possibly owned by another request or worker) are never re-claimed;
+          * a failed row whose delivery is unconfirmed (it may already be live) is never re-claimed — it
+            needs an explicit retry with `acknowledge_duplicate_risk=true`;
+          * a failed / pending / scheduled row is claimed with a conditional UPDATE, so exactly one
+            caller wins it even without the lock;
+          * duplicate platforms in the request collapse to one row.
+
+        This is at-most-once CLAIMING of a row inside this service. It is not exactly-once delivery:
+        no platform here offers an idempotency key, and a crash between the platform call and the
+        commit is handled by the "delivery unconfirmed" flow, not by a guarantee.
+
+        Status is set before the commit on purpose: setting it after leaves the attribute dirty on the
+        caller's session, and a later commit (e.g. get_db()'s post-yield commit) would then flush it
+        over a background task's `posted`.
+        """
+        platforms = list(dict.fromkeys(platforms))
+        await self._lock_campaign(db, campaign_id)
+
+        existing_rows = (await db.execute(
+            select(SocialPost).where(
+                SocialPost.campaign_id == campaign_id,
+                SocialPost.platform.in_(platforms),
+            ).order_by(SocialPost.created_at.desc())
+        )).scalars().all()
+        by_platform: dict[str, list[SocialPost]] = {}
+        for row in existing_rows:
+            if row.scheduled_at == scheduled_at and row.status != "cancelled":
+                by_platform.setdefault(row.platform, []).append(row)
+
+        future = scheduled_at is not None and scheduled_at > datetime.utcnow()
+        rows: list[SocialPost] = []
+        to_claim: list[SocialPost] = []
+        for platform in platforms:
+            ad, poster = await select_post_creative(db, campaign_id, platform, ad_copy_id, poster_id)
+            selected_ad = ad.id if ad else None
+            selected_poster = poster.id if poster else None
+            if requires_approval and settings.SOCIAL_MODE == "live" and not await creative_is_approved(
+                db, platform, selected_ad, selected_poster,
+            ):
+                continue
+            candidates = [
+                row for row in by_platform.get(platform, [])
+                if (row.poster_id, row.ad_copy_id) == (selected_poster, selected_ad)
+                or ((row.poster_id, row.ad_copy_id) == (poster_id, ad_copy_id)
+                    and row.status in ("posted", "posting"))
+            ]
+            if not candidates:
+                row = SocialPost(
+                    campaign_id=campaign_id, platform=platform, ad_copy_id=selected_ad,
+                    poster_id=selected_poster, scheduled_at=scheduled_at,
+                    requires_approval=requires_approval, status="scheduled" if future else "posting",
+                )
+                db.add(row)
+                rows.append(row)
+                if not future:
+                    to_claim.append(row)
+                continue
+            if future:
+                rows.append(candidates[0])
+                continue
+            # A row that was sent or is being sent wins over any retryable older row.
+            protected = next((r for r in candidates if r.status in ("posted", "posting")), None)
+            if protected is None:
+                protected = next((r for r in candidates if is_delivery_unconfirmed(r)), None)
+            if protected is not None:
+                rows.append(protected)
+                continue
+            retryable = next((r for r in candidates if r.status in CLAIMABLE_STATUSES), None)
+            if retryable is None:
+                rows.append(candidates[0])
+                continue
+            rows.append(retryable)
+            to_claim.append(retryable)
+
+        claimed: list[SocialPost] = []
+        for row in to_claim:
+            if row.id is None:
+                claimed.append(row)          # brand-new row, ours by construction
+                continue
+            result = await db.execute(
+                update(SocialPost)
+                .where(SocialPost.id == row.id)
+                .where(SocialPost.status.in_(CLAIMABLE_STATUSES))
+                .values(status="posting")
+            )
+            if result.rowcount == 1:
+                claimed.append(row)
+        await db.commit()
+        for row in rows:
+            await db.refresh(row)
+        return rows, claimed
+
     async def create_posts_for_platforms(
         self,
         db: AsyncSession,
@@ -361,64 +658,17 @@ class SocialPostingService:
         ad_copy_id: Optional[str] = None,
         poster_id: Optional[str] = None,
     ) -> list[SocialPost]:
-        """
-        Create one `SocialPost` row per platform, already committed and marked
-        `posting`.
-
-        Centralizes an ordering fix that mattered more than it looks: setting
-        `status = "posting"` AFTER a commit leaves the attribute dirty on the
-        caller's session, and a later commit on that same session (e.g.
-        get_db()'s post-yield commit in a request handler) then flushes it —
-        silently reverting a background task's `posted` if the task finished
-        first. Verified directly: rows sat at `posting` with a populated
-        platform_post_id, i.e. published but permanently reported as
-        in-flight. Setting status before the commit here means every caller
-        gets the fix automatically instead of needing to reproduce the
-        ordering by hand.
-        """
-        existing_rows = (await db.execute(
-            select(SocialPost).where(
-                SocialPost.campaign_id == campaign_id,
-                SocialPost.platform.in_(platforms),
-            )
-        )).scalars().all()
-        existing_by_platform = {}
-        for row in existing_rows:
-            if row.poster_id == poster_id and row.ad_copy_id == ad_copy_id:
-                existing_by_platform[row.platform] = row
-        posts = []
-        for platform in platforms:
-            existing = existing_by_platform.get(platform)
-            if existing is not None:
-                # Reuse posted, in-flight, and failed rows. The publish method
-                # can safely retry a failed row, while reusing posted/in-flight
-                # rows prevents a second platform call after an ambiguous run.
-                posts.append(existing)
-                continue
-            posts.append(SocialPost(
-                campaign_id=campaign_id,
-                platform=platform,
-                ad_copy_id=ad_copy_id,
-                poster_id=poster_id,
-                status="posting",
-            ))
-        for sp in posts:
-            if sp.id is None:
-                db.add(sp)
-            else:
-                # If we reused an existing row that was failed/pending, mark it posting
-                sp.status = "posting"
-        await db.commit()
-        for sp in posts:
-            await db.refresh(sp)
-        return posts
+        """Compatibility wrapper: every row for the platforms. Use `claim_posts_for_platforms` to
+        know which rows this call may actually publish."""
+        rows, _claimed = await self.claim_posts_for_platforms(
+            db, campaign_id, platforms, ad_copy_id, poster_id,
+        )
+        return rows
 
     async def publish_platforms(
         self,
         db: AsyncSession,
         posts: list[SocialPost],
-        text: str,
-        image_url: Optional[str] = None,
     ) -> None:
         """
         Publish each already-created `SocialPost` row in turn, on the same
@@ -436,15 +686,25 @@ class SocialPostingService:
         """
         for sp in posts:
             try:
-                if sp.status == "posted":
-                    logger.info("publish_skip_already_posted post_id=%s platform=%s", sp.id, sp.platform)
+                if sp.status != "posting":
+                    # Only rows a caller claimed (status "posting") are published. A posted, failed or
+                    # unconfirmed row here means someone else owns it or it must not be re-sent.
+                    logger.info(
+                        "publish_skip_not_claimed post_id=%s platform=%s status=%s",
+                        sp.id, sp.platform, sp.status,
+                    )
                     continue
-                await self.publish(db, sp, text, image_url)
+                await self.publish_stored_post(db, sp)
                 await db.commit()
             except Exception:
                 logger.exception(
                     "publish_platforms_failed post_id=%s platform=%s", sp.id, sp.platform,
                 )
+
+    async def publish_stored_post(self, db: AsyncSession, post: SocialPost) -> SocialPost:
+        text = await resolve_post_text(db, post.campaign_id, post.ad_copy_id, post.platform)
+        image_url = await resolve_post_image(db, post.poster_id, post.campaign_id)
+        return await self.publish(db, post, text, image_url)
 
     async def schedule(
         self,
@@ -493,9 +753,7 @@ class SocialPostingService:
             claimed += 1
             try:
                 sp = await db.get(SocialPost, post_id, populate_existing=True)
-                text = await resolve_post_text(db, sp.campaign_id, sp.ad_copy_id)
-                image_url = await resolve_post_image(db, sp.poster_id)
-                await self.publish(db, sp, text, image_url)
+                await self.publish_stored_post(db, sp)
                 await db.commit()
             except Exception as exc:
                 await db.rollback()
@@ -514,14 +772,18 @@ class SocialPostingService:
     async def sync_metrics(self, db: AsyncSession, social_post: SocialPost) -> Optional[PostMetrics]:
         """Pull engagement for one published post and record it as an AnalyticsEvent.
 
-        Upserts on (campaign, platform, day) so re-syncing refreshes the day's
+        Upserts per published post and UTC day so re-syncing refreshes the day's
         numbers instead of stacking duplicate rows onto the chart.
         """
         if social_post.status != "posted" or not social_post.platform_post_id:
             return None
+        if settings.SOCIAL_MODE == "live" and social_post.is_mock:
+            return None
 
         adapter = _get_adapter(social_post.platform)
         metrics = await adapter.fetch_metrics(social_post.platform_post_id)
+        if metrics.is_mock and social_post.source_type == "ACTUAL":
+            return None
         if metrics.unavailable:
             logger.info(
                 "metrics_unavailable",
@@ -541,41 +803,9 @@ class SocialPostingService:
             await self._log(db, social_post.id, "metrics_failed", {"error": metrics.error})
             return metrics
 
-        # Today's row, found with a half-open datetime range. `func.date(col) == "YYYY-MM-DD"` worked on SQLite
-        # but fails on PostgreSQL ("operator does not exist: date = character varying"), which made every
-        # metrics sync return 500 there.
-        day_start = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
-        existing = (
-            await db.execute(
-                select(AnalyticsEvent)
-                .where(AnalyticsEvent.campaign_id == social_post.campaign_id)
-                .where(AnalyticsEvent.platform == social_post.platform)
-                .where(AnalyticsEvent.event_date >= day_start)
-                .where(AnalyticsEvent.event_date < day_start + timedelta(days=1))
-            )
-        ).scalars().first()
-
-        event = existing or AnalyticsEvent(
-            campaign_id=social_post.campaign_id,
-            platform=social_post.platform,
-        )
-        event.event_date = datetime.utcnow()
-        event.impressions = metrics.impressions
-        event.clicks = metrics.clicks
-        event.likes = metrics.likes
-        event.shares = metrics.shares
-        event.comments = metrics.comments
-        event.reach = metrics.reach
-        event.ctr = metrics.ctr
-        event.is_mock = metrics.is_mock
-        event.source_type = "SIMULATED" if metrics.is_mock else "ACTUAL"
-        event.source_system = f"{social_post.platform}_adapter"
-        event.source_reference = social_post.platform_post_id
-        event.synced_at = datetime.utcnow()
-        if existing is None:
-            db.add(event)
-
-        await db.flush()
+        # Serialize observations so a concurrent sync sees the committed snapshot.
+        await self._lock_campaign(db, social_post.campaign_id)
+        await record_post_metrics(db, social_post, metrics, datetime.utcnow())
         await self._log(db, social_post.id, "metrics_synced", metrics.as_dict())
         logger.info(
             "metrics_synced",
@@ -598,6 +828,7 @@ class SocialPostingService:
         synced, failed, mocked = 0, 0, 0
         for sp in posts:
             metrics = await self.sync_metrics(db, sp)
+            await db.commit()
             if metrics is None:
                 continue
             if metrics.ok:
@@ -748,7 +979,7 @@ class SocialPostingService:
             input_source_type="ACTUAL",
             source_system="telegram_comment",
             source_reference=comment.platform_comment_id,
-            model_name=result.get("model_name", "DistilBERT SST-2"),
+            model_name=result.get("model_name"),
             model_version=result.get("model_version"),
         ))
         return True
@@ -776,6 +1007,13 @@ class SocialPostingService:
                 "healthy": healthy,
                 "mode": "live" if adapter.is_live else "mock",
             }
+            if adapter.is_live and configured and p in ("instagram", "facebook"):
+                # Which account the token reaches, token validity/expiry/permissions, Instagram quota.
+                # Public facts only; never the token. Cached, and never allowed to break the status call.
+                try:
+                    results[p]["details"] = await account_status(p)
+                except Exception as exc:
+                    results[p]["details"] = {"error": redact_credentials(f"{type(exc).__name__}: {exc}")}
         return results
 
     async def health_check_all(self) -> dict[str, bool]:

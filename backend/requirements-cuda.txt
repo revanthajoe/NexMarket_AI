@@ -1,0 +1,13 @@
+# CUDA runtime libraries needed by bitsandbytes' native library (libbitsandbytes_cuda121.so) in the GPU image.
+# Installed ONLY for GPU builds (docker/docker-compose.gpu.yml sets CUDA_RUNTIME_REQUIREMENTS); the CPU image never sees this file.
+#
+# Why: the torch 2.1.2+cu121 wheel from the PyTorch index bundles cuBLAS/cuDNN/NVRTC inside torch/lib but ships
+# neither cuSPARSE nor an unversioned libcudart.so.12. `ldd libbitsandbytes_cuda121.so` shows
+# libcusparse.so.12 and libcudart.so.12 "not found", which makes bitsandbytes fall back to a stub and 4-bit (NF4) model
+# loading fail with "'NoneType' object has no attribute 'cquantize_blockwise_fp16_nf4'".
+#
+# Versions are the ones torch 2.1.2+cu121 itself is built against (CUDA 12.1). Installed with --no-deps, so every
+# library needed is listed explicitly (cuSPARSE itself needs nvJitLink).
+nvidia-cuda-runtime-cu12==12.1.105
+nvidia-cusparse-cu12==12.1.0.106
+nvidia-nvjitlink-cu12==12.1.105

@@ -21,6 +21,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    false,
     func,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -179,6 +180,8 @@ class Campaign(Base):
     preferred_platform: Mapped[str] = mapped_column(String(100), nullable=False)
     brand_style: Mapped[Optional[str]] = mapped_column(String(255))
     budget: Mapped[Optional[float]] = mapped_column(Float)
+    post_schedule: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    click_url: Mapped[Optional[str]] = mapped_column(String(2048))
     status: Mapped[str] = mapped_column(String(50), default="draft")
     # draft | generating | ready | posted | archived
 
@@ -186,6 +189,17 @@ class Campaign(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), onupdate=func.now()
     )
+
+    # Pipeline execution state (see app/services/pipeline_state.py). Written only
+    # by the process that owns the run; the status endpoint merely reads it.
+    pipeline_run_id: Mapped[Optional[str]] = mapped_column(String(36))
+    pipeline_owner: Mapped[Optional[str]] = mapped_column(String(64))  # boot id of the owning process
+    pipeline_state: Mapped[Optional[str]] = mapped_column(String(20))  # running | completed | failed
+    pipeline_started_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    last_heartbeat_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    current_step: Mapped[Optional[str]] = mapped_column(String(50))
+    pipeline_finished_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    failure_reason: Mapped[Optional[str]] = mapped_column(String(500))
 
     # Relationships. `passive_deletes=True` on every one of these: each child's
     # FK is declared `ondelete="CASCADE"` (see e.g. Poster.campaign_id below),
@@ -328,6 +342,7 @@ class AdCopy(Base):
     cta_variants: Mapped[Optional[list]] = mapped_column(JSON)
     hashtags: Mapped[Optional[list]] = mapped_column(JSON)
     tone: Mapped[Optional[str]] = mapped_column(String(100))
+    language: Mapped[Optional[str]] = mapped_column(String(32))
     # True when Qwen's output failed to parse as JSON (twice — see
     # ad_generator.py's retry) and this is the hardcoded English placeholder
     # template instead of a real generation result. Same provenance-flag
@@ -349,6 +364,25 @@ class AdCopy(Base):
 # ─────────────────────────────────────────────────────────────────────────────
 # Social Post
 # ─────────────────────────────────────────────────────────────────────────────
+class PipelineRunResult(Base):
+    __tablename__ = "pipeline_run_results"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    campaign_id: Mapped[str] = mapped_column(ForeignKey("campaigns.id", ondelete="CASCADE"), index=True)
+    snapshot: Mapped[dict] = mapped_column(JSON)
+
+
+class CreativeApproval(Base):
+    __tablename__ = "creative_approvals"
+    __table_args__ = (UniqueConstraint("platform", "poster_id", "ad_copy_id", name="uq_creative_approval"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    platform: Mapped[str] = mapped_column(String(100))
+    poster_id: Mapped[str] = mapped_column(ForeignKey("posters.id", ondelete="CASCADE"))
+    ad_copy_id: Mapped[str] = mapped_column(ForeignKey("ad_copies.id", ondelete="CASCADE"))
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
 class SocialPost(Base):
     __tablename__ = "social_posts"
 
@@ -367,6 +401,8 @@ class SocialPost(Base):
     # Scheduling
     scheduled_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
     posted_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    requires_approval: Mapped[bool] = mapped_column(Boolean, server_default=false(), default=False)
+    tracking_destination: Mapped[Optional[str]] = mapped_column(String(2048))
 
     # Status tracking
     status: Mapped[str] = mapped_column(String(50), default="pending")
@@ -465,6 +501,9 @@ class AnalyticsEvent(Base):
     source_type: Mapped[str] = mapped_column(String(20), nullable=False, default="UNKNOWN")
     source_system: Mapped[Optional[str]] = mapped_column(String(100))
     source_reference: Mapped[Optional[str]] = mapped_column(String(500))
+    event_key: Mapped[Optional[str]] = mapped_column(String(64), unique=True)
+    provider_snapshot: Mapped[Optional[dict]] = mapped_column(JSON)
+    reward_consumed_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
     # Set on every metrics sync so the UI can show how fresh the data is.
     synced_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
@@ -528,6 +567,10 @@ class LeadScore(Base):
     model_version_id: Mapped[Optional[str]] = mapped_column(
         ForeignKey("model_versions.id", ondelete="SET NULL")
     )
+    # The real outcome, recorded later by the owner. These ACTUAL labels are what the lead model
+    # must be retrained on (the shipped artifact has no real training data behind it).
+    converted: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)
+    outcome_recorded_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
     campaign: Mapped["Campaign"] = relationship(back_populates="lead_scores")

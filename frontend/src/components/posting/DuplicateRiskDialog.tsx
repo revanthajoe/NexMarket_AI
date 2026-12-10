@@ -21,11 +21,11 @@ export function DuplicateRiskDialog({ platform, detail, pending, onConfirm, onCa
       role="alertdialog"
       aria-modal="true"
       aria-labelledby="duplicate-risk-title"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
     >
-      <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-xl">
+      <div className="w-full max-w-md rounded-xl bg-panel p-6 shadow-lg border border-line">
         <div className="flex items-start gap-3">
-          <AlertTriangle className="mt-0.5 flex-shrink-0 text-amber-500" size={20} />
+          <AlertTriangle className="mt-0.5 flex-shrink-0 text-warning" size={20} />
           <div>
             <h2 id="duplicate-risk-title" className="text-base font-semibold text-slate-900">
               This {platform} post may already be live
@@ -54,7 +54,7 @@ export function DuplicateRiskDialog({ platform, detail, pending, onConfirm, onCa
             type="button"
             onClick={onCancel}
             disabled={pending}
-            className="rounded-lg border border-slate-200 px-4 py-2 text-sm font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+            className="btn-secondary px-4 py-2 text-sm disabled:opacity-50"
           >
             Cancel
           </button>
@@ -62,7 +62,7 @@ export function DuplicateRiskDialog({ platform, detail, pending, onConfirm, onCa
             type="button"
             onClick={onConfirm}
             disabled={!understood || pending}
-            className="flex items-center gap-2 rounded-lg bg-amber-600 px-4 py-2 text-sm font-semibold text-white hover:bg-amber-700 disabled:opacity-50"
+            className="flex items-center gap-2 rounded-lg bg-amber-700 px-4 py-2 text-sm font-semibold text-white hover:bg-amber-800 disabled:opacity-50"
           >
             {pending && <Loader2 size={14} className="animate-spin" />}
             Retry anyway

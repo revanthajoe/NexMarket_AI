@@ -1,7 +1,7 @@
 """
 app/services/ai/sentiment.py
 ──────────────────────────────
-Adapter: routes sentiment requests to InferenceManager → DistilBERTService.
+Adapter: routes sentiment requests to InferenceManager → the multilingual sentiment service.
 """
 from __future__ import annotations
 
@@ -9,6 +9,9 @@ import logging
 from typing import List
 
 from app.core.logging import get_logger
+from app.services.model_metadata import _MODEL_NAMES
+
+SENTIMENT_MODEL_NAME = _MODEL_NAMES["distilbert"]
 
 logger = get_logger(__name__)
 
@@ -35,7 +38,7 @@ class SentimentService:
             results = await inference_manager.analyze_sentiment(texts)
         except Exception as exc:
             logger.warning("sentiment_unavailable error=%s", exc)
-            raise RuntimeError("UNAVAILABLE: DistilBERT sentiment model is unavailable") from exc
+            raise RuntimeError("UNAVAILABLE: sentiment model is unavailable") from exc
 
         for result in results:
             # The keyword fallback is a guess, not a model output. Stamping it
@@ -45,7 +48,7 @@ class SentimentService:
             result["source_type"] = "FALLBACK" if is_fallback else "PREDICTED"
             result["input_source_type"] = source_type
             result["is_fallback"] = is_fallback
-            result["model_name"] = None if is_fallback else "DistilBERT SST-2"
+            result["model_name"] = None if is_fallback else SENTIMENT_MODEL_NAME
             result["model_version"] = None if is_fallback else result.get("model_used", "unknown")
             result["source_system"] = (
                 "keyword_fallback" if is_fallback else (source_system or "customer_text")

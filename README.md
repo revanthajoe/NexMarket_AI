@@ -70,7 +70,7 @@ Submit a product → NexMarket AI automatically:
 | LLM         | Qwen 2.5 Instruct (local) / OpenAI GPT-4o         |
 | Image Gen   | Stable Diffusion XL (local) / DALL·E 3            |
 | Vision      | Qwen2.5-VL (local) / GPT-4o Vision                |
-| Sentiment   | DistilBERT (HuggingFace Transformers)             |
+| Sentiment   | Multilingual XLM-RoBERTa (positive, neutral, negative) |
 | Lead ML     | XGBoost (trained on synthetic data)               |
 | Forecasting | LSTM (pure PyTorch — NO GRU, NO TensorFlow)        |
 | Optimization| Thompson Sampling Contextual Bandit               |
@@ -281,17 +281,19 @@ With these settings:
 ```bash
 cd backend
 
-# Fast suite (18 tests, ~3 min) — run this normally
+# Backend suite, including campaign, publishing, analytics and workflow regressions
 pytest -m "not heavy" -v
 
-# Heavy suite — real SDXL poster generation, ~12 min, needs its own process
+# Heavy suite — real GPU poster generation in a separate process
 pytest -m heavy -v
 ```
 
 Tests cover: health check, campaign CRUD, sentiment analysis, lead scoring,
 ad copy generation, LSTM forecasting, engagement analytics, the n8n
 trigger/status contract, social posting, campaign optimization, campaign
-reports, and SDXL seed determinism.
+reports, and SDXL seed determinism. From `frontend/`, run `npm test` for component
+tests and `npm run test:e2e` for login through simulated delivery. See
+[Testing](docs/testing.md) for browser and multilingual benchmark setup.
 
 **Why the split:** with `IMAGE_PROVIDER=local`, poster generation loads
 Qwen2.5-3B + SDXL + Qwen2.5-VL. On a 6GB GPU it cannot share a process with the
@@ -308,7 +310,7 @@ back to CPU, and fp16 matmul fails with `"addmm_impl_cpu_" not implemented for
 3. **Mock-first** — everything works without API keys for demo
 4. **n8n as orchestrator only** — all AI logic stays in FastAPI services
 5. **Async FastAPI** — non-blocking poster/adcopy generation with BackgroundTasks
-6. **Synthetic data bootstrap** — XGBoost and LSTM train on first run if no saved model
+6. **Model provenance** — deployed XGBoost and LSTM artifacts are indicative until validated on real data. Missing artifacts and insufficient history are reported explicitly.
 7. **Thompson Sampling** — interpretable contextual bandit for optimization
 8. **Structlog** — JSON logs in production, pretty in dev
 
@@ -321,7 +323,7 @@ back to CPU, and fp16 matmul fails with `"addmm_impl_cpu_" not implemented for
 | Poster Generator | Stable Diffusion XL local | SVG mock                    |
 | Ad Generator     | Qwen 2.5 Instruct (local) | Template strings            |
 | Poster Evaluator | Qwen2.5-VL (local)         | Mock scores                 |
-| Sentiment        | DistilBERT                 | Keyword rules               |
+| Sentiment        | Multilingual XLM-RoBERTa   | Keyword rules               |
 | Lead Prediction  | XGBoost (synthetic train)  | Heuristic formula           |
 | Forecasting      | LSTM (PyTorch, synthetic)  | Linear trend extrapolation  |
 | Optimization     | Thompson Sampling Bandit   | Static platform priors      |

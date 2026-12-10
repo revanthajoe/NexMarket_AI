@@ -4,15 +4,16 @@ Backend does ALL AI logic; n8n is purely the orchestrator.
 """
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 from typing import Any, Dict
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db
-from app.models.models import AdCopy, Campaign, Poster, SocialPost
+from app.models.models import AdCopy, Campaign, PipelineRunResult, Poster, SocialPost
 from app.schemas.schemas import AnalyticsIngestRequest, N8nTriggerCampaign, N8nWebhookResponse
 from app.services.ai.ad_generator import ad_copy_generator
 from app.services.ai.lead_prediction import lead_prediction_service
@@ -21,8 +22,20 @@ from app.services.ai.poster_evaluator import poster_evaluator
 from app.services.ai.poster_generator import poster_generator
 from app.services.ai.sentiment import sentiment_service
 from app.services.optimization.optimizer import campaign_optimizer
-from app.services.posting.posting_service import available_platforms, social_posting_service
+from app.services.posting.posting_service import (
+    SUPPORTED_PLATFORMS,
+    available_platforms,
+    social_posting_service,
+    unattended_publishing_blocked,
+)
 from app.services.model_metadata import active_model_version_id
+from app.services.pipeline_state import (
+    PipelineHeartbeat,
+    claim_run,
+    finish_run,
+    pipeline_snapshot,
+    start_claimed_run,
+)
 from app.services.sdxl_lora import active_sdxl_runtime
 from app.core.security import require_app_or_n8n_access, require_n8n_access
 
@@ -33,6 +46,7 @@ router = APIRouter(prefix="/n8n", tags=["n8n Webhooks"])
 async def n8n_trigger_campaign(
     payload: N8nTriggerCampaign,
     background_tasks: BackgroundTasks,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     _: None = Depends(require_app_or_n8n_access),
 ):
@@ -49,38 +63,45 @@ async def n8n_trigger_campaign(
     if not campaign:
         raise HTTPException(status_code=404, detail="Campaign not found")
 
-    # If this is from the frontend/CLI (no execution_id) and n8n is configured,
-    # forward it to the real n8n webhook so n8n orchestrates the run.
-    if not payload.execution_id and settings.N8N_WEBHOOK_BASE:
+    prior_status = campaign.status
+    if payload.run_id:
+        await require_n8n_access(request.headers.get("x-n8n-api-key"), request.headers.get("authorization"))
+        if campaign.pipeline_run_id != payload.run_id:
+            raise HTTPException(status_code=409, detail="Pipeline run has been superseded")
+        run_id = payload.run_id
+    else:
+        run_id = await claim_run(payload.campaign_id)
+        if run_id is None:
+            await db.refresh(campaign)
+            return N8nWebhookResponse(
+                status="accepted", message="Campaign pipeline already running",
+                data={"run_id": campaign.pipeline_run_id, "already_running": True},
+            )
+
+    accepted = {"steps": payload.steps, "run_id": run_id}
+    if not payload.run_id and not payload.execution_id and settings.N8N_WEBHOOK_BASE:
         import httpx
+
         url = f"{settings.N8N_WEBHOOK_BASE.rstrip('/')}/nexmarket-campaign"
+        headers = {"X-N8N-API-Key": settings.N8N_API_KEY} if settings.N8N_API_KEY else {}
         try:
             async with httpx.AsyncClient() as client:
-                headers = (
-                    {"X-N8N-API-Key": settings.N8N_API_KEY}
-                    if settings.N8N_API_KEY else {}
+                response = await client.post(
+                    url, json={**payload.model_dump(), "run_id": run_id}, headers=headers, timeout=5.0,
                 )
-                r = await client.post(url, json={
-                    "campaign_id": payload.campaign_id,
-                    "platforms": payload.platforms,
-                    "force_poster": payload.force_poster,
-                }, headers=headers, timeout=5.0)
-                r.raise_for_status()
-            log.info("Handed off campaign %s to n8n webhook", payload.campaign_id)
+                response.raise_for_status()
             return N8nWebhookResponse(
-                status="accepted",
-                message=f"Campaign pipeline handed off to n8n for {payload.campaign_id}",
-                data={"steps": payload.steps},
+                status="accepted", message="Campaign pipeline handed off to n8n", data=accepted,
             )
-        except Exception as e:
-            log.warning("Failed to reach n8n webhook (%s). Falling back to local orchestration. Error: %s", url, e)
+        except httpx.HTTPError:
+            log.warning("n8n handoff failed for run %s; attempting local dispatch", run_id)
 
-    # A campaign that is already published stays published when analytics/learning
-    # steps are re-run on it (the recurring n8n analytics job does exactly that).
-    prior_status = campaign.status
-    if campaign.status not in {"posted", "failed"} or any(
-        step in payload.steps for step in ("poster", "evaluate", "adcopy", "optimize", "post")
-    ):
+    if not await start_claimed_run(payload.campaign_id, run_id):
+        return N8nWebhookResponse(
+            status="accepted", message="Campaign pipeline already dispatched", data=accepted,
+        )
+    await db.refresh(campaign)
+    if set(payload.steps) & {"poster", "evaluate", "adcopy", "optimize", "post"}:
         campaign.status = "generating"
     # Commit before scheduling: the background task writes the final status on
     # its own session, and this request's post-yield commit would otherwise land
@@ -94,6 +115,7 @@ async def n8n_trigger_campaign(
         execution_id: str | None,
         force_poster: bool,
         prior_status: str | None = None,
+        run_id: str = "",
     ):
         import logging
         from app.db.session import AsyncSessionLocal
@@ -104,7 +126,7 @@ async def n8n_trigger_campaign(
         # connection sharing with the request that spawned this task. The SQLite
         # pragmas are applied by the engine's connect listener, so this session
         # gets WAL and the 30s busy timeout without asking.
-        async with AsyncSessionLocal() as bg_db:
+        async with AsyncSessionLocal() as bg_db, PipelineHeartbeat(campaign_id, run_id) as hb:
             try:
                 c = await bg_db.get(Campaign, campaign_id)
                 if not c:
@@ -118,6 +140,7 @@ async def n8n_trigger_campaign(
                 )
 
                 # ── Poster ────────────────────────────────────────────────
+                await hb.set_step("poster")
                 if "poster" in steps:
                     # Idempotency: skip if poster already exists, unless upgrading from mock
                     existing_posters = (await bg_db.execute(
@@ -178,12 +201,24 @@ async def n8n_trigger_campaign(
                             await bg_db.commit()
                             await bg_db.refresh(poster)
                             results["poster_id"] = poster.id
+                            try:
+                                from app.services.ai.evaluation_store import persist_generator_evaluation
+                                await persist_generator_evaluation(bg_db, poster)
+                            except Exception as exc:  # never fail the poster step over its evaluation row
+                                log.warning("pipeline_persist_evaluation_failed poster_id=%s: %s", poster.id, exc)
+                            # The generator already scored this poster with full
+                            # campaign context; keep it so the evaluate step does
+                            # not run the (minutes-long) vision model a second time.
+                            gen_eval = (gen.get("metadata_") or {}).get("evaluation")
+                            if isinstance(gen_eval, dict) and gen_eval:
+                                results["poster_eval"] = (poster.id, gen_eval)
                             log.info("pipeline_poster_done id=%s", poster.id)
                         except Exception as exc:
                             log.error("pipeline_poster_failed: %s", exc, exc_info=True)
                             raise
 
                 # ── Evaluate ──────────────────────────────────────────────
+                await hb.set_step("evaluate")
                 # A sibling of the poster step, not a child of it: a run that
                 # requests `evaluate` without `poster` still has to score the
                 # campaign's existing poster. Nested, it never did.
@@ -197,55 +232,55 @@ async def n8n_trigger_campaign(
                         )).scalar_one_or_none()
                         poster_obj = await bg_db.get(Poster, poster_id) if poster_id else None
                         if poster_obj:
-                            # Two stacked bugs lived here:
-                            #  1. evaluate() already returns the normalized,
-                            #     schema-ready dict. Calling normalize() on
-                            #     it again read sub-scores from a nested
-                            #     "dimensions" key it no longer has, zeroing
-                            #     every dimension.
-                            #  2. normalize() also returns "fallback", which
-                            #     is not a column, so PosterEvaluation(**norm)
-                            #     raised TypeError — swallowed by the except
-                            #     below, meaning this step never actually
-                            #     persisted an evaluation at all.
-                            # Build from the model's own columns instead.
-                            from app.models.models import PosterEvaluation
-                            norm = await poster_evaluator.evaluate(poster_obj.image_url)
-                            columns = {c.name for c in PosterEvaluation.__table__.columns}
-                            ev = PosterEvaluation(
-                                poster_id=poster_obj.id,
-                                **{k: v for k, v in norm.items() if k in columns},
+                            # One evaluation per poster. The generator already scored it and the
+                            # poster step stored that row, so an existing row (real, or an unscored
+                            # fallback) is not evaluated again: a failed run is bounded but costs
+                            # minutes and the same image fails the same way. A user re-runs an
+                            # unscored poster explicitly via POST /posters/{id}/evaluate.
+                            from app.services.ai.evaluation_store import (
+                                build_evaluation, evaluations_for, persist_generator_evaluation,
                             )
-                            if norm.get("source_type") == "PREDICTED":
-                                ev.model_version_id = await active_model_version_id(bg_db, "qwen_vl")
-                            bg_db.add(ev)
-                            await bg_db.commit()
-                            log.info("pipeline_evaluate_done poster_id=%s", poster_obj.id)
+                            reused = results.get("poster_eval")
+                            if reused and reused[0] == poster_obj.id:
+                                await persist_generator_evaluation(bg_db, poster_obj)  # no-op if stored
+                            existing_evals = await evaluations_for(bg_db, poster_obj.id)
+                            if existing_evals:
+                                log.info(
+                                    "pipeline_skip_evaluate poster_id=%s already evaluated (%s)",
+                                    poster_obj.id,
+                                    "unscored; run POST /posters/{id}/evaluate to retry"
+                                    if all(e.is_fallback for e in existing_evals) else "scored",
+                                )
+                            else:
+                                norm = await poster_evaluator.evaluate(poster_obj.image_url)
+                                bg_db.add(await build_evaluation(bg_db, poster_obj.id, norm))
+                                await bg_db.commit()
+                                log.info("pipeline_evaluate_done poster_id=%s", poster_obj.id)
                     except Exception as exc:
                         log.error("pipeline_evaluate_failed: %s", exc, exc_info=True)
 
                 # ── Ad Copy ───────────────────────────────────────────────
+                await hb.set_step("adcopy")
                 if "adcopy" in steps:
-                    # Idempotency: skip if ad copies already exist
-                    existing_copies = (await bg_db.execute(
-                        select(AdCopy).where(AdCopy.campaign_id == campaign_id).limit(1)
-                    )).scalars().all()
-
-                    if existing_copies:
-                        log.info("pipeline_skip_adcopy campaign_id=%s already has copies", campaign_id)
-                    else:
+                    requested = platforms if platforms is not None else (
+                        SUPPORTED_PLATFORMS if c.preferred_platform == "all" else [c.preferred_platform]
+                    )
+                    existing_platforms = set(await bg_db.scalars(
+                        select(AdCopy.platform).where(AdCopy.campaign_id == campaign_id, AdCopy.fallback.is_(False))
+                    ))
+                    adcopy_platforms = [
+                        platform for platform in requested
+                        if platform in SUPPORTED_PLATFORMS and platform not in existing_platforms
+                    ]
+                    if adcopy_platforms:
                         try:
-                            platforms = (
-                                [c.preferred_platform]
-                                if c.preferred_platform != "all"
-                                else ["instagram", "facebook", "telegram", "whatsapp"]
-                            )
                             from app.services.ai.brand_kit import get_brand_kit
+                            language = get_brand_kit(c.id).language
                             copies = await ad_copy_generator.generate(
                                 c.product_name, c.description, c.offer,
                                 c.target_audience, c.campaign_goal,
-                                platforms=platforms,
-                                language=get_brand_kit(c.id).language,
+                                platforms=adcopy_platforms,
+                                language=language,
                             )
                             for platform, data in copies.items():
                                 is_fallback = data.get("fallback", False)
@@ -256,6 +291,7 @@ async def n8n_trigger_campaign(
                                     body=data.get("body", ""),
                                     cta_variants=data.get("cta_variants"),
                                     hashtags=data.get("hashtags"),
+                                    language=language,
                                     fallback=is_fallback,
                                     source_type="FALLBACK" if is_fallback else "PREDICTED",
                                     source_system="template" if is_fallback else "local_qwen",
@@ -270,6 +306,7 @@ async def n8n_trigger_campaign(
                             raise
 
                 # ── Optimize ──────────────────────────────────────────────
+                await hb.set_step("optimize")
                 if "optimize" in steps:
                     from app.models.models import OptimizationResult
                     existing_opt = (await bg_db.execute(
@@ -294,6 +331,8 @@ async def n8n_trigger_campaign(
                                 campaign_goal=c.campaign_goal,
                                 target_audience=c.target_audience,
                                 budget=c.budget,
+                                platform_history=await campaign_optimizer.platform_history(bg_db, c.id),
+                                platforms=available_platforms(),
                             )
                             results["optimization"] = opt
 
@@ -320,6 +359,7 @@ async def n8n_trigger_campaign(
                             raise
 
                 # ── Post ──────────────────────────────────────────────────
+                await hb.set_step("post")
                 # Publishes to every platform in `platforms` independently —
                 # see SocialPostingService.publish_platforms(). This used to
                 # publish to exactly one platform (the optimizer's pick, or
@@ -330,7 +370,14 @@ async def n8n_trigger_campaign(
                 # SocialPost.status row, exactly like the standalone
                 # /posting/campaign/{id}/publish endpoint — this step must
                 # never raise for a publish failure.
-                if "post" in steps:
+                # Server-side gate for UNATTENDED live publishing: in SOCIAL_MODE=live this step needs
+                # both LIVE_PUBLISHING_ENABLED and AUTO_PUBLISH_LIVE. When closed it is skipped (no
+                # rows, nothing sent) and the campaign is not marked failed. Mock mode is unaffected.
+                post_blocked = unattended_publishing_blocked() if "post" in steps else None
+                if post_blocked:
+                    log.warning("pipeline_skip_post_live_gate campaign_id=%s reason=%s", campaign_id, post_blocked)
+                    results["post_skipped"] = post_blocked
+                if "post" in steps and not post_blocked:
                     configured_platforms = available_platforms()
                     configured_platform_set = set(configured_platforms)
                     if platforms is not None:
@@ -359,25 +406,17 @@ async def n8n_trigger_campaign(
                     posted_platforms = {p.platform for p in existing_posts}
                     platforms_to_post = [p for p in target_platforms if p not in posted_platforms]
 
-                    if not platforms_to_post:
-                        log.info("pipeline_skip_post campaign_id=%s no new eligible platforms", campaign_id)
-                        posts = []
-                    else:
-                        posts = await social_posting_service.create_posts_for_platforms(
-                            bg_db, c.id, platforms_to_post,
-                            ad_copy_id=None, poster_id=results.get("poster_id"),
+                    if platforms_to_post:
+                        rows, posts = await social_posting_service.claim_posts_for_platforms(
+                            bg_db, c.id, platforms_to_post, poster_id=results.get("poster_id"),
+                            scheduled_at=c.post_schedule, requires_approval=True,
                         )
-
-                    text_content = f"{c.product_name} — {c.offer}"
-                    image_url = None
-                    if results.get("poster_id"):
-                        poster_obj = await bg_db.get(Poster, results["poster_id"])
-                        image_url = poster_obj.image_url if poster_obj else None
-
-                    await social_posting_service.publish_platforms(bg_db, posts, text_content, image_url)
-                    log.info("pipeline_post_done platforms=%s", platforms_to_post)
+                        if len(rows) < len(platforms_to_post):
+                            log.info("pipeline_waiting_for_creative_approval campaign_id=%s", campaign_id)
+                        await social_posting_service.publish_platforms(bg_db, posts)
 
                 # ── Analytics sync ────────────────────────────────────────────
+                await hb.set_step("analytics")
                 # Pull live platform metrics into ACTUAL AnalyticsEvent rows when
                 # a post has actually been published. This is the only legitimate
                 # real-world observation source for the learning loop.
@@ -395,6 +434,7 @@ async def n8n_trigger_campaign(
                         log.error("pipeline_analytics_failed: %s", exc, exc_info=True)
 
                 # ── Sentiment ─────────────────────────────────────────────
+                await hb.set_step("sentiment")
                 # Only actual user text is eligible for the real sentiment path.
                 # Synthetic campaign-copy sentiment is deliberately skipped so the
                 # provenance boundary is preserved.
@@ -461,6 +501,7 @@ async def n8n_trigger_campaign(
                             log.error("pipeline_sentiment_failed: %s", exc, exc_info=True)
 
                 # ── Lead Prediction ────────────────────────────────────────
+                await hb.set_step("lead_prediction")
                 # Use only eligible ACTUAL analytics features. If no actual signal
                 # exists, do not generate a synthetic lead score.
                 if "lead_prediction" in steps:
@@ -542,6 +583,7 @@ async def n8n_trigger_campaign(
                             log.error("pipeline_lead_prediction_failed: %s", exc, exc_info=True)
 
                 # ── Forecast ───────────────────────────────────────────────
+                await hb.set_step("forecast")
                 # Runs the LSTM engagement forecast.  Requires at least 14
                 # ACTUAL AnalyticsEvent rows for this campaign; the LSTM
                 # service raises ValueError("INSUFFICIENT_DATA...") rather
@@ -572,6 +614,8 @@ async def n8n_trigger_campaign(
                                     "shares": e.shares,
                                     "comments": e.comments,
                                     "ctr": e.ctr,
+                                    "impressions": e.impressions,
+                                    "clicks": e.clicks,
                                     "reach": e.reach,
                                     "source_type": e.source_type,
                                     "event_date": e.event_date,
@@ -612,49 +656,23 @@ async def n8n_trigger_campaign(
                             log.error("pipeline_forecast_failed: %s", exc, exc_info=True)
 
                 # ── Reward sync ─────────────────────────────────────────────
+                await hb.set_step("reward_sync")
                 # Reuse the same idempotent ACTUAL-outcome reward path as the
                 # optimization endpoint; do not create a second reward engine.
                 if "reward_sync" in steps:
-                    from app.models.models import AnalyticsEvent, OptimizationResult
+                    from app.models.models import OptimizationResult
                     opt_rows = (await bg_db.execute(
                         select(OptimizationResult)
                         .where(OptimizationResult.campaign_id == campaign_id)
                         .order_by(OptimizationResult.created_at.desc())
                     )).scalars().all()
                     for opt in opt_rows:
-                        if opt.bandit_updated:
-                            continue
-                        if opt.source_type != "RECOMMENDATION":
-                            continue
-                        event = (await bg_db.execute(
-                            select(AnalyticsEvent)
-                            .where(AnalyticsEvent.campaign_id == campaign_id)
-                            .where(AnalyticsEvent.platform == opt.recommended_platform)
-                            .where(AnalyticsEvent.source_type == "ACTUAL")
-                            .order_by(AnalyticsEvent.event_date.desc())
-                            .limit(1)
-                        )).scalar_one_or_none()
-                        if event is None:
-                            opt.reward_source = "UNKNOWN"
-                            opt.reward = None
-                            opt.analytics_reference = None
-                            continue
-                        # clicks is nullable (Telegram ingestion never sets
-                        # it); comparing None to 0 raises TypeError.
-                        reward = 1.0 if (event.clicks or 0) > 0 else 0.0
-                        await campaign_optimizer.record_result(
-                            opt.recommended_platform,
-                            clicked=reward > 0,
-                            campaign_goal=c.campaign_goal,
-                            target_audience=c.target_audience
-                        )
-                        opt.reward = reward
-                        opt.reward_source = "ACTUAL"
-                        opt.analytics_reference = f"analytics_event:{event.id}"
-                        opt.bandit_updated = True
+                        await campaign_optimizer.consume_reward(bg_db, c, opt)
                     await bg_db.commit()
 
                 # ── Finalise ──────────────────────────────────────────────
+                await hb.set_step("finalise")
+                final_status = None
                 if "post" in steps:
                     posted = (await bg_db.execute(
                         select(SocialPost.id)
@@ -662,15 +680,21 @@ async def n8n_trigger_campaign(
                         .where(SocialPost.status == "posted")
                         .limit(1)
                     )).first()
-                    c.status = "posted" if posted else "ready"
+                    final_status = "posted" if posted else "ready"
                 elif prior_status == "posted":
                     # Re-running learning steps ("optimize" marks the campaign
                     # "generating" while it runs) must not un-publish it.
-                    c.status = "posted"
-                elif c.status not in {"posted", "failed"}:
-                    c.status = "ready"
-                await bg_db.commit()
-                log.info("pipeline_finished campaign_id=%s status=%s", campaign_id, c.status)
+                    final_status = "posted"
+                elif set(steps) & {"poster", "evaluate", "adcopy", "optimize"}:
+                    final_status = "ready"
+                # Only the run that still owns the campaign may finish it: if
+                # recovery declared it failed (or a newer run took over) this
+                # is a no-op, so a late finisher never resurrects it.
+                owned = await finish_run(campaign_id, run_id, "completed", final_status=final_status)
+                if owned:
+                    log.info("pipeline_finished campaign_id=%s status=%s", campaign_id, final_status or c.status)
+                else:
+                    log.warning("pipeline_finish_ignored campaign_id=%s run_id=%s (no longer the owner)", campaign_id, run_id)
 
             except Exception as exc:
                 log.error("pipeline_unhandled_error campaign_id=%s: %s", campaign_id, exc, exc_info=True)
@@ -680,12 +704,21 @@ async def n8n_trigger_campaign(
                 # is still marked "failed" below so the UI stays accurate.
                 await bg_db.rollback()
                 # Mark campaign as failed so the UI can reflect it, unless it already succeeded
-                async with AsyncSessionLocal() as err_db:
-                    failed_c = await err_db.get(Campaign, campaign_id)
-                    if failed_c and failed_c.status not in ("posted", "ready"):
-                        # A failed re-run of learning steps leaves a published campaign published.
-                        failed_c.status = "posted" if prior_status == "posted" else "failed"
-                        await err_db.commit()
+                # A failed re-run of learning steps leaves a published campaign published.
+                await finish_run(
+                    campaign_id, run_id, "failed",
+                    reason=f"{type(exc).__name__}: {exc}",
+                    final_status="posted" if prior_status == "posted" else "failed",
+                    only_if_status_in=("generating", "draft", "failed"),
+                )
+            except asyncio.CancelledError:
+                # Server shutting down mid-run: record it rather than leaving a ghost.
+                await asyncio.shield(finish_run(
+                    campaign_id, run_id, "failed", reason="pipeline cancelled (server shutdown)",
+                    final_status="posted" if prior_status == "posted" else "failed",
+                    only_if_status_in=("generating", "draft", "failed"),
+                ))
+                raise
 
     background_tasks.add_task(
         run_pipeline,
@@ -695,53 +728,38 @@ async def n8n_trigger_campaign(
         payload.execution_id,
         payload.force_poster,
         prior_status,
+        run_id,
     )
     return N8nWebhookResponse(
         status="accepted",
         message=f"Campaign pipeline started for {payload.campaign_id}",
-        data={"steps": payload.steps},
+        data=accepted,
     )
-
-
-# A pipeline that's still "generating" after this long didn't crash cleanly —
-# it was orphaned (e.g. the dev server restarted mid-task, which silently
-# kills the BackgroundTasks coroutine before it can mark the campaign
-# "failed"). Without this the frontend polls forever with nothing to make it
-# stop, since nothing else ever updates the row.
-STALE_GENERATING_TIMEOUT_SECONDS = 20 * 60
 
 
 @router.get("/status/{campaign_id}", response_model=Dict[str, Any])
 async def n8n_campaign_status(
     campaign_id: str,
+    run_id: str | None = None,
     db: AsyncSession = Depends(get_db),
     _: None = Depends(require_app_or_n8n_access),
 ):
-    """n8n polls this to check pipeline progress."""
+    """Pipeline progress for n8n and the UI. Strictly read-only: it reports the
+    persisted run state (heartbeat, step, failure reason) and never changes it.
+    Declaring a run failed is the job of the run itself or of startup/periodic
+    recovery, never of a poll."""
     campaign = await db.get(Campaign, campaign_id)
     if not campaign:
         raise HTTPException(status_code=404, detail="Campaign not found")
 
-    if campaign.status == "generating" and campaign.updated_at:
-        age = (datetime.utcnow() - campaign.updated_at).total_seconds()
-        if age > STALE_GENERATING_TIMEOUT_SECONDS:
-            campaign.status = "failed"
-            await db.commit()
-            await db.refresh(campaign)
+    if run_id is not None:
+        archived = await db.get(PipelineRunResult, run_id)
+        if archived is not None and archived.campaign_id == campaign_id:
+            return archived.snapshot
+        if campaign.pipeline_run_id != run_id:
+            raise HTTPException(status_code=409, detail="Pipeline run has been superseded")
 
-    posts_r = await db.execute(
-        select(SocialPost).where(SocialPost.campaign_id == campaign_id)
-    )
-    posts = posts_r.scalars().all()
-
-    return {
-        "campaign_id": campaign_id,
-        "status": campaign.status,
-        "posts": [
-            {"platform": p.platform, "status": p.status, "is_mock": p.is_mock}
-            for p in posts
-        ],
-    }
+    return await pipeline_snapshot(db, campaign)
 
 
 @router.post("/analytics/ingest")
@@ -752,6 +770,7 @@ async def n8n_ingest_analytics(
 ):
     """n8n calls this to push analytics events from platform APIs."""
     from app.models.models import AnalyticsEvent
+    from app.services.analytics_events import CLICK_SOURCE, event_key, upsert_event
 
     campaign_id = data.campaign_id
     campaign = await db.get(Campaign, campaign_id)
@@ -759,6 +778,9 @@ async def n8n_ingest_analytics(
         raise HTTPException(status_code=404, detail="Campaign not found")
 
     requested_source_type = data.source_type
+    source_system = data.source_system or "n8n"
+    if source_system == CLICK_SOURCE or source_system.endswith("_adapter"):
+        raise HTTPException(status_code=422, detail="This analytics source is assigned by the server")
 
     from app.core.config import settings
     # Direct n8n ingestion is untrusted. Real ACTUAL provenance is assigned
@@ -769,7 +791,7 @@ async def n8n_ingest_analytics(
     else:
         source_type = requested_source_type
 
-    event = AnalyticsEvent(
+    values = dict(
         campaign_id=campaign_id,
         platform=data.platform,
         event_date=data.event_date,
@@ -784,11 +806,46 @@ async def n8n_ingest_analytics(
         spend=data.spend,
         is_mock=source_type == "SIMULATED",
         source_type=source_type,
-        source_system=data.source_system or "n8n",
+        source_system=source_system,
         source_reference=data.source_reference,
         synced_at=datetime.utcnow(),
     )
-    db.add(event)
+    # Commit now, not in get_db()'s post-yield cleanup: that runs AFTER the response is sent, so a
+    # failing commit (e.g. PostgreSQL rejecting an aware datetime or an over-length string) still
+    # answered 200 {"status": "ok"} with nothing stored.
+    import logging
+    from sqlalchemy.exc import DataError, IntegrityError, SQLAlchemyError
+
+    try:
+        if data.source_reference or "event_date" in data.model_fields_set:
+            identity = data.source_reference or data.event_date.isoformat()
+            key = event_key("n8n", campaign_id, data.platform, source_system, identity)
+            await social_posting_service._lock_campaign(db, campaign_id)
+            already_keyed = await db.scalar(select(AnalyticsEvent.id).where(AnalyticsEvent.event_key == key))
+            if not already_keyed:
+                legacy = select(AnalyticsEvent).where(
+                    AnalyticsEvent.event_key.is_(None), AnalyticsEvent.campaign_id == campaign_id,
+                    AnalyticsEvent.platform == data.platform, AnalyticsEvent.source_system == source_system,
+                    AnalyticsEvent.source_reference == data.source_reference,
+                )
+                if not data.source_reference:
+                    legacy = legacy.where(AnalyticsEvent.event_date == data.event_date)
+                event = await db.scalar(legacy.order_by(AnalyticsEvent.created_at, AnalyticsEvent.id).limit(1))
+                if event:
+                    event.event_key = key
+                    await db.flush()
+            await upsert_event(db, key, values)
+        else:
+            db.add(AnalyticsEvent(**values))
+        await db.commit()
+    except (DataError, IntegrityError) as exc:
+        await db.rollback()
+        logging.getLogger(__name__).warning("analytics_ingest_rejected campaign_id=%s: %s", campaign_id, type(exc).__name__)
+        raise HTTPException(status_code=422, detail="Analytics event rejected: a value is invalid or too long.")
+    except SQLAlchemyError as exc:
+        await db.rollback()
+        logging.getLogger(__name__).error("analytics_ingest_commit_failed campaign_id=%s: %s", campaign_id, type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Analytics event could not be stored. Try again.")
     return {"status": "ok"}
 
 
@@ -800,6 +857,10 @@ async def n8n_trigger_report(
 ):
     """n8n triggers a report generation."""
     campaign_id = data.get("campaign_id")
+    if not isinstance(campaign_id, str) or not campaign_id:
+        raise HTTPException(status_code=422, detail="campaign_id is required")
+    if await db.get(Campaign, campaign_id) is None:
+        raise HTTPException(status_code=404, detail="Campaign not found")
     return {
         "status": "ok",
         "message": f"Report generation triggered for {campaign_id}",

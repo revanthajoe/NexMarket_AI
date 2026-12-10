@@ -46,9 +46,8 @@ async def test_workflow_json_validity():
     node_names = [n["name"] for n in workflow["nodes"]]
     # Ensure production pipeline stages exist
     assert "Trigger Creation" in node_names
-    assert "Trigger Publish" in node_names
-    assert "Wait Analytics" in node_names
-    assert "Trigger Learning" in node_names
+    assert "Poll Creation Status" in node_names
+    assert "Pipeline Complete" in node_names
 
 @pytest.mark.asyncio
 async def test_no_fabricated_actual_metrics_and_math_random():

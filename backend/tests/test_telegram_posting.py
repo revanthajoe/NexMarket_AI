@@ -126,7 +126,7 @@ async def test_telegram_comment_and_sentiment_are_actual_then_predicted(client, 
                 "text": texts[0], "label": "positive", "positive_score": 0.98,
                 "negative_score": 0.01, "neutral_score": 0.01, "confidence": 0.98,
                 "model_used": "distilbert", "source_type": "PREDICTED",
-                "is_fallback": False, "model_name": "DistilBERT SST-2",
+                "is_fallback": False, "model_name": "XLM-RoBERTa Sentiment (multilingual)",
             }],
             "summary": {"positive": 1, "neutral": 0, "negative": 0},
         }
@@ -155,7 +155,7 @@ async def test_telegram_comment_and_sentiment_are_actual_then_predicted(client, 
         assert comment.source_type == "ACTUAL"
         assert sentiment.source_type == "PREDICTED"
         assert sentiment.input_source_type == "ACTUAL"
-        assert sentiment.model_name == "DistilBERT SST-2"
+        assert sentiment.model_name == "XLM-RoBERTa Sentiment (multilingual)"
 
 
 @pytest.mark.asyncio

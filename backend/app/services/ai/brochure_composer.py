@@ -132,7 +132,7 @@ class BrochureComposer:
     # ── Font helper (identical policy to PosterComposer) ────────────────────
 
     def _font_path(self, text: str, bold: bool = False) -> str:
-        if text_shaper.has_tamil(text):
+        if text_shaper.needs_script_font(text):
             return text_shaper.font_for_text(text, bold=bold)
         custom = self.font_bold_path if bold else self.font_reg_path
         return custom or text_shaper.font_for_text(text, bold=bold)
@@ -655,6 +655,21 @@ class BrochureComposer:
                 for row in range(top_grad_h):
                     alpha = int(180 * (1.0 - (row / top_grad_h)))
                     draw.line([(0, row), (W, row)], fill=(10, 12, 18, alpha))
+
+                if spec.composition_strategy == "hero_focused":
+                    # The hero layout puts brand, headline, offer and CTA in the upper-left block. With
+                    # only top/bottom gradients, white copy sat directly on bright backdrops (white walls,
+                    # light screens) and was unreadable. Darken the left side, fading to clear.
+                    # Drawn on its own layer and alpha-composited: ImageDraw *replaces* pixels, so
+                    # drawing straight onto the overlay erased the bottom gradient under it and left
+                    # a hard vertical edge where this scrim ended.
+                    side_w = int(W * 0.62)
+                    scrim = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+                    scrim_draw = ImageDraw.Draw(scrim)
+                    for col in range(side_w):
+                        alpha = int(170 * (1.0 - col / side_w) ** 1.5)
+                        scrim_draw.line([(col, 0), (col, H)], fill=(10, 12, 18, alpha))
+                    overlay.alpha_composite(scrim)
             
             elif spec.composition_strategy == "split_visual":
                 split_h = int(H * 0.35)
@@ -662,20 +677,24 @@ class BrochureComposer:
                 draw.rectangle([0, H - split_h, W, H], fill=bg_color)
             
             # Brand / Logo
+            brand_bottom = margin_x
             if kit and kit.logo_path:
                 try:
                     with Image.open(kit.logo_path) as raw_logo:
                         logo = raw_logo.convert("RGBA")
-                    logo_w = min(int(W * 0.25), 250)
-                    logo_h = int(logo_w * logo.height / logo.width)
-                    logo = logo.resize((logo_w, logo_h), Image.LANCZOS)
+                    scale = min(int(W * 0.25) / logo.width, 250 / logo.width, (H * 0.2) / logo.height)
+                    logo = logo.resize((max(1, int(logo.width * scale)), max(1, int(logo.height * scale))), Image.LANCZOS)
                     overlay.alpha_composite(logo, (margin_x, margin_x))
+                    brand_bottom += logo.height
                 except Exception as e:
                     logger.warning("Failed to paste logo: %s", e)
             else:
                 brand_font = self._font_path(spec.brand_name, bold=True)
                 brand_img = text_shaper.render_text(spec.brand_name, brand_font, int(H * 0.035), (255, 255, 255, 255))
                 overlay.alpha_composite(brand_img, (margin_x, margin_x))
+                brand_ink = brand_img.getbbox()
+                if brand_ink:
+                    brand_bottom += brand_ink[3]
 
             # Typography sizes
             hl_size = int(H * 0.08) if spec.composition_strategy == "offer_focused" else int(H * 0.065)
@@ -686,6 +705,10 @@ class BrochureComposer:
             hl_y = H - int(H * 0.38) if spec.composition_strategy != "split_visual" else H - int(H * 0.32)
             if spec.composition_strategy == "hero_focused":
                 hl_y = int(H * 0.12)
+            # Keep enough space for complex-script ascenders and combining marks.
+            # Their visible glyphs can extend above the nominal font metrics, so
+            # the earlier 2% gap still let Tamil headlines touch the brand wordmark.
+            hl_y = max(hl_y, brand_bottom + int(H * 0.06))
                 
             # Quick text wrap implementation
             words = spec.headline.upper().split()

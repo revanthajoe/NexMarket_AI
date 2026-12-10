@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { Greeting } from "@/components/dashboard/Greeting";
 import { Megaphone, Plus, TrendingUp, Zap, Target, ImageIcon, Users, Bot, Twitter, Facebook, Instagram, ChevronRight, ChevronLeft } from "lucide-react";
 import dynamic from "next/dynamic";
 import { DashboardStats } from "@/components/dashboard/DashboardStats";
@@ -33,9 +34,7 @@ export default function DashboardPage() {
       <div className="flex items-start justify-between gap-4 mb-2">
         <div>
           <p className="text-sm font-medium text-slate-500 mb-1" suppressHydrationWarning>
-            Good morning 👋 · {new Date().toLocaleDateString('en-GB', {
-              weekday: 'long', day: 'numeric', month: 'short', year: 'numeric'
-            })}
+            <Greeting />
           </p>
           <h1 className="text-2xl font-bold tracking-tight text-slate-900">
             NexMarket AI is ready.
@@ -44,33 +43,33 @@ export default function DashboardPage() {
       </div>
 
       {/* ── Hero banner ────────────────────────────────────────── */}
-      <div className="relative overflow-hidden bg-gradient-to-r from-blue-600 to-violet-600 rounded-3xl p-8 sm:p-12 text-white shadow-xl">
+      <div className="relative overflow-hidden bg-hero rounded-xl p-8 sm:p-10 text-white shadow-card">
         <div className="relative z-10 flex flex-col md:flex-row items-center justify-between gap-8">
           <div className="space-y-4 max-w-2xl">
-            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white/20 backdrop-blur-sm border border-white/30 text-sm font-medium">
+            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white/20 border border-white/30 text-sm font-medium">
               <Bot size={16} />
               <span>NexMarket AI Assistant</span>
             </div>
-            <h1 className="text-4xl md:text-5xl font-extrabold tracking-tight">
+            <h1 className="text-3xl md:text-4xl font-bold tracking-tight">
               From Idea to Impact with AI
             </h1>
-            <p className="text-blue-100 text-lg md:text-xl max-w-xl">
+            <p className="text-blue-100 dark:text-white/80 text-base md:text-lg max-w-xl">
               Automate your marketing workflow, generate stunning visuals, and analyze engagement in real-time.
             </p>
             <div className="flex gap-4 pt-4">
-              <Link href="/campaign/new" className="bg-white text-blue-600 px-6 py-3 rounded-xl font-bold flex items-center gap-2 hover:bg-blue-50 transition-colors">
+              <Link href="/campaign/new" className="bg-white text-primary-hover px-5 py-2.5 rounded-lg font-semibold flex items-center gap-2 hover:bg-blue-50 transition-colors">
                 <Plus size={18} /> New Campaign
               </Link>
             </div>
           </div>
           <div className="hidden md:flex gap-6 opacity-80">
-            <div className="w-16 h-16 rounded-2xl bg-white/10 backdrop-blur-md flex items-center justify-center border border-white/20 animate-pulse">
+            <div className="w-16 h-16 rounded-xl bg-white/10 flex items-center justify-center border border-white/20">
               <Twitter size={32} />
             </div>
-            <div className="w-16 h-16 rounded-2xl bg-white/10 backdrop-blur-md flex items-center justify-center border border-white/20 animate-pulse delay-75">
+            <div className="w-16 h-16 rounded-xl bg-white/10 flex items-center justify-center border border-white/20">
               <Facebook size={32} />
             </div>
-            <div className="w-16 h-16 rounded-2xl bg-white/10 backdrop-blur-md flex items-center justify-center border border-white/20 animate-pulse delay-150">
+            <div className="w-16 h-16 rounded-xl bg-white/10 flex items-center justify-center border border-white/20">
               <Instagram size={32} />
             </div>
           </div>
@@ -85,7 +84,7 @@ export default function DashboardPage() {
 
       {/* ── Two column: Recent Campaigns & Generated Posters ────────────────── */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <div className="glass rounded-2xl p-6 shadow-sm border border-slate-200 bg-white">
+        <div className="glass rounded-2xl p-6 shadow-sm border border-slate-200 bg-panel">
           <div className="flex items-center justify-between mb-4">
             <h2 className="text-sm font-bold text-slate-800 uppercase tracking-wider flex items-center gap-2">
               <Megaphone size={16} className="text-blue-500" /> Recent Campaigns
@@ -95,10 +94,10 @@ export default function DashboardPage() {
           <RecentCampaigns />
         </div>
         
-        <div className="glass rounded-2xl p-6 shadow-sm border border-slate-200 bg-white">
+        <div className="glass rounded-2xl p-6 shadow-sm border border-slate-200 bg-panel">
           <div className="flex items-center justify-between mb-4">
             <h2 className="text-sm font-bold text-slate-800 uppercase tracking-wider flex items-center gap-2">
-              <ImageIcon size={16} className="text-cyan-500" /> Generated Posters
+              <ImageIcon size={16} className="text-primary" /> Generated Posters
             </h2>
           </div>
           <GeneratedPostersCarousel />
@@ -107,11 +106,11 @@ export default function DashboardPage() {
 
       {/* ── Two column: Engagement Forecast & AI Insights ────────────────────────── */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        <div className="lg:col-span-2 glass rounded-2xl p-6 shadow-sm border border-slate-200 bg-white">
+        <div className="lg:col-span-2 glass rounded-2xl p-6 shadow-sm border border-slate-200 bg-panel">
           <div className="flex items-center justify-between mb-5">
             <div>
               <h2 className="text-base font-bold text-slate-800 flex items-center gap-2">
-                <TrendingUp size={18} className="text-emerald-500" /> Engagement Forecast
+                <TrendingUp size={18} className="text-accent" /> Engagement Forecast
               </h2>
               <p className="text-xs text-slate-500 mt-0.5">
                 Predictive analytics and historical performance for the next 14 days
@@ -124,7 +123,7 @@ export default function DashboardPage() {
           <EngagementChart />
         </div>
         
-        <div className="glass rounded-2xl p-6 shadow-sm border border-slate-200 bg-white">
+        <div className="glass rounded-2xl p-6 shadow-sm border border-slate-200 bg-panel">
           <h2 className="text-sm font-bold text-slate-800 mb-4 uppercase tracking-wider flex items-center gap-2">
              <Bot size={16} className="text-violet-500" /> AI Insights
           </h2>
@@ -133,9 +132,9 @@ export default function DashboardPage() {
       </div>
 
       {/* ── Quick Actions Bar ────────────────── */}
-      <div className="bg-white border border-slate-200 shadow-sm rounded-2xl p-6 mt-4">
+      <div className="bg-panel border border-slate-200 shadow-sm rounded-2xl p-6 mt-4">
         <h2 className="text-sm font-bold text-slate-800 mb-4 uppercase tracking-wider flex items-center gap-2">
-          <Zap size={16} className="text-amber-500" /> Quick Actions
+          <Zap size={16} className="text-primary" /> Quick Actions
         </h2>
         <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
           {QUICK_ACTIONS.map(({ href, label, icon: Icon, bg, text }) => (

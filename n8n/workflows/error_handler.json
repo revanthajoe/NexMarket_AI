@@ -142,7 +142,7 @@
   },
   "settings": {
     "executionOrder": "v1",
-    "timezone": "UTC"
+    "timezone": "__TIMEZONE__"
   },
   "pinData": {},
   "tags": []

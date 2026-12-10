@@ -7,6 +7,8 @@ services:
     build:
       args:
         TORCH_INDEX_URL: https://download.pytorch.org/whl/cu121
+        # cuSPARSE / libcudart for bitsandbytes (see backend/requirements-cuda.txt)
+        CUDA_RUNTIME_REQUIREMENTS: requirements-cuda.txt
 
   backend:
     deploy:

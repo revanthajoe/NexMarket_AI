@@ -31,14 +31,14 @@ export default function ErrorBoundary({
       <div className="flex items-center gap-3 mt-6">
         <button
           onClick={() => reset()}
-          className="btn-brand px-5 py-2.5 rounded-xl text-sm font-semibold flex items-center gap-2"
+          className="btn-brand px-5 py-2.5 rounded-lg text-sm font-semibold flex items-center gap-2"
         >
           <RotateCcw size={15} />
           Try Again
         </button>
         <button
           onClick={() => window.location.reload()}
-          className="px-5 py-2.5 rounded-xl text-sm font-semibold border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 transition-colors"
+          className="px-5 py-2.5 rounded-xl text-sm font-semibold border border-slate-200 bg-panel text-slate-700 hover:bg-slate-50 transition-colors"
         >
           Reload Page
         </button>

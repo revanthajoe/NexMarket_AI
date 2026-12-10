@@ -10,13 +10,23 @@ import {
   AlertTriangle, Info,
 } from "lucide-react";
 import {
-  api, invalidateCache, PIPELINE_STEPS, LANGUAGES,
+  api, ApiError, invalidateCache, PIPELINE_STEPS, LANGUAGES,
   Campaign, Poster, PosterEvaluation, PosterFeedback, AdCopy,
-  SocialPost, Forecast, Optimization, BrandKitInfo,
+  SocialPost, Forecast, Optimization, BrandKitInfo, N8nStatus,
 } from "@/lib/api";
 import { AdCopyTab, PostingTab } from "@/components/campaign/CampaignTabs";
+import { CampaignEditForm } from "@/components/campaign/CampaignEditForm";
+import { OptimizationResultView } from "@/components/optimization/OptimizationResultView";
 import { CampaignPipelineStatus, PipelineStage } from "@/components/campaign/CampaignPipelineStatus";
 import { getPosterImageUrl, isMockPoster } from "@/lib/poster";
+import { HumanReviewNotice } from "@/components/ui/HumanReviewNotice";
+import {
+  MAX_SETTLE_ATTEMPTS,
+  failedPublishMessage,
+  hasInFlightPost,
+  shouldGiveUpPolling,
+} from "@/lib/resilience";
+import { applyLiveStep, describeRun, isRunLive, runState } from "@/lib/pipelineStatus";
 
 // Dynamic imports for heavy chart components — split from main bundle
 const PosterRadarChart = dynamic(
@@ -31,20 +41,6 @@ const ForecastLineChart = dynamic(
 type TabId = "overview" | "poster" | "adcopy" | "posting" | "forecast" | "optimize";
 
 const POLL_INTERVAL_MS = 3000;
-const MAX_POLL_MS = 25 * 60 * 1000;
-
-const PIPELINE_STEP_LABELS: Record<string, string> = {
-  poster: "Generating poster…",
-  evaluate: "Evaluating poster…",
-  adcopy: "Writing ad copy…",
-  optimize: "Optimizing placement…",
-  post: "Publishing to platforms…",
-  analytics: "Collecting analytics…",
-  sentiment: "Running sentiment analysis…",
-  lead_prediction: "Scoring leads…",
-  forecast: "Running LSTM forecast…",
-  reward_sync: "Syncing rewards…",
-};
 
 const STATUS_BADGE: Record<string, string> = {
   draft:      "bg-slate-100 text-slate-600 border border-slate-200",
@@ -123,7 +119,7 @@ function PosterImage({
 
   return (
     <div
-      className="w-full h-full bg-white border border-slate-200 rounded-xl overflow-hidden
+      className="w-full h-full bg-panel border border-slate-200 rounded-xl overflow-hidden
                  relative group cursor-pointer"
       onClick={onClick}
     >
@@ -165,7 +161,8 @@ export default function CampaignDetailPage() {
   const [actionLoading, setActionLoading] = useState("");
   const [regeneratingPosterId, setRegeneratingPosterId] = useState<string | null>(null);
   const [pipelineStatus, setPipelineStatus] = useState<string | null>(null);
-  const [pipelineStep, setPipelineStep]   = useState<string>("");
+  const [pipelineSnapshot, setPipelineSnapshot] = useState<N8nStatus | null>(null);
+  const [stalledDismissed, setStalledDismissed] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [resourceErrors, setResourceErrors] = useState<Record<string, string>>({});
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -258,43 +255,45 @@ export default function CampaignDetailPage() {
   useEffect(() => stopPolling, [stopPolling]);
 
   /** Poll the backend until the pipeline leaves "generating". Also used to RESUME after a reload. */
-  const startPolling = useCallback(() => {
+  const startPolling = useCallback((runId?: string) => {
     stopPolling();
-    const startedAt = Date.now();
-    let stepIdx = 0;
-    const steps = PIPELINE_STEPS;
+    let failures = 0;
 
     pollRef.current = setInterval(async () => {
-      // Cycle through step labels to give user feedback
-      setPipelineStep(PIPELINE_STEP_LABELS[steps[stepIdx % steps.length]] || "Processing…");
-      stepIdx++;
-
       let snapshot;
       try {
-        snapshot = await api.n8n.status(id);
-      } catch {
-        return;
-      }
-      setPipelineStatus(snapshot.status);
-
-      if (snapshot.status === "generating") {
-        if (Date.now() - startedAt > MAX_POLL_MS) {
+        snapshot = await api.n8n.status(id, runId);
+        failures = 0;
+      } catch (error) {
+        // A status endpoint that keeps failing must not leave the spinner running for 25 minutes.
+        failures++;
+        const superseded = error instanceof ApiError && error.status === 409;
+        if (superseded || shouldGiveUpPolling(failures)) {
           stopPolling();
           setActionLoading("");
           setPipelineStatus(null);
-          setPipelineStep("");
-          toast.error("Still generating after 25 minutes — check the backend, then refresh.");
+          setPipelineSnapshot(null);
+          toast.error(superseded ? "A newer pipeline run superseded this one."
+            : "Lost contact with the backend while the pipeline was running. Refresh to see its current state.");
         }
         return;
       }
+      setPipelineStatus(snapshot.status);
+      setPipelineSnapshot(snapshot);
+      const state = runState(snapshot);
+      if (state !== "stalled") setStalledDismissed(false);
+
+      // Keep polling while the run is alive or merely stalled (it may recover). Elapsed time never
+      // ends it: only the backend declaring completed/failed does.
+      if (isRunLive(state)) return;
 
       stopPolling();
       setActionLoading("");
       setPipelineStatus(null);
-      setPipelineStep("");
+      setPipelineSnapshot(null);
       invalidateCache();
       await load();
-      if (snapshot.status === "failed") {
+      if (state === "failed") {
         toast.error("Pipeline failed — check the backend logs.");
       } else {
         toast.success("Pipeline complete!");
@@ -305,43 +304,70 @@ export default function CampaignDetailPage() {
   const runPipeline = useCallback(async () => {
     setActionLoading("Full Pipeline");
     setPipelineStatus("generating");
-    setPipelineStep("Starting pipeline…");
+    setPipelineSnapshot(null);
+    setStalledDismissed(false);
     try {
-      await api.n8n.trigger(id, PIPELINE_STEPS, true);
+      const response = await api.n8n.trigger(id, PIPELINE_STEPS);
+      const runId = response.data?.run_id;
+      startPolling(typeof runId === "string" ? runId : undefined);
     } catch (err: unknown) {
       setActionLoading("");
       setPipelineStatus(null);
-      setPipelineStep("");
+      setPipelineSnapshot(null);
       toast.error(`Failed to start pipeline: ${err instanceof Error ? err.message : String(err)}`);
       return;
     }
 
-    startPolling();
   }, [id, startPolling]);
 
   // Reloading (or leaving and returning) mid-pipeline used to lose the progress UI and leave the
   // campaign "generating" with a clickable Run Pipeline. Resume polling instead.
   useEffect(() => {
-    if (campaign?.status === "generating" && !pollRef.current) {
+    let active = true;
+    api.n8n.status(id).then((snapshot) => {
+      if (!active || pollRef.current || !isRunLive(runState(snapshot))) return;
       setActionLoading("Full Pipeline");
       setPipelineStatus("generating");
-      startPolling();
+      setPipelineSnapshot(snapshot);
+      startPolling(snapshot.run_id ?? undefined);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [id, startPolling]);
+
+  // The backend can answer a publish before it has committed the row, so a read right afterwards may
+  // still show "posting". Re-read the history a few times instead of leaving that stale state on screen.
+  const settleAttempts = useRef(0);
+  useEffect(() => {
+    if (!hasInFlightPost(posts)) {
+      settleAttempts.current = 0;
+      return;
     }
-  }, [campaign?.status, startPolling]);
+    if (settleAttempts.current >= MAX_SETTLE_ATTEMPTS) return;
+    const timer = setTimeout(async () => {
+      settleAttempts.current += 1;
+      invalidateCache();
+      try {
+        setPosts(await api.posting.getBycampaign(id));
+      } catch {
+        /* keep what is shown; the next attempt or a reload will retry */
+      }
+    }, 3000);
+    return () => clearTimeout(timer);
+  }, [posts, id]);
 
 
   if (loading) {
     return (
       <div className="space-y-4 animate-fade-in">
-        <div className="bg-white border border-slate-200 rounded-2xl p-6 h-28 shimmer" />
-        <div className="bg-white border border-slate-200 rounded-2xl p-5 h-40 shimmer" />
-        <div className="bg-white border border-slate-200 rounded-2xl p-6 h-64 shimmer" />
+        <div className="bg-panel border border-slate-200 rounded-2xl p-6 h-28 shimmer" />
+        <div className="bg-panel border border-slate-200 rounded-2xl p-5 h-40 shimmer" />
+        <div className="bg-panel border border-slate-200 rounded-2xl p-6 h-64 shimmer" />
       </div>
     );
   }
   if (!campaign) {
     return (
-      <div className="bg-white border border-slate-200 rounded-xl p-10 text-center">
+      <div className="bg-panel border border-slate-200 rounded-xl p-10 text-center">
         <AlertTriangle size={32} className="text-amber-400 mx-auto mb-3" />
         <p className="text-slate-700 font-medium">
           {loadError ? "Unable to load campaign" : "Campaign not found"}
@@ -356,7 +382,7 @@ export default function CampaignDetailPage() {
               Retry
             </button>
           )}
-          <a href="/campaigns" className="btn-brand px-4 py-2 rounded-lg text-sm font-semibold">
+          <a href="/campaign" className="btn-brand px-4 py-2 rounded-lg text-sm font-semibold">
             Back to campaigns
           </a>
         </div>
@@ -370,7 +396,8 @@ export default function CampaignDetailPage() {
   const hasPublishedPost = posts.some((post) => post.status === "posted");
   const hasPendingPost = posts.some((post) => ["pending", "posting", "scheduled"].includes(post.status));
 
-  const pipelineStages: PipelineStage[] = [
+  const liveRun = describeRun(pipelineSnapshot);
+  const baseStages: PipelineStage[] = [
     { label: "Create",   state: "complete",                                                                                    note: "saved" },
     { label: "Generate", state: hasPoster ? "complete" : campaign.status === "generating" ? "active" : "pending" },
     { label: "Evaluate", state: hasEvaluation || posters.length > 1 || hasPublishedPost || hasPendingPost ? "complete" : hasPoster ? "pending" : "unavailable" },
@@ -382,6 +409,12 @@ export default function CampaignDetailPage() {
     { label: "Optimize", state: "pending", note: "RECOMMENDATION" },
     { label: "Reward",   state: "pending", note: "ACTUAL required" },
   ];
+
+  const pipelineStages = applyLiveStep(
+    baseStages,
+    pipelineSnapshot?.current_step,
+    pipelineStatus !== null && isRunLive(liveRun.state),
+  );
 
   return (
     <div className="space-y-5">
@@ -402,14 +435,14 @@ export default function CampaignDetailPage() {
               </div>
             </div>
             <button onClick={() => { void load(); }}
-              className="shrink-0 px-3 py-1.5 rounded-lg border border-amber-300 bg-white text-amber-800 text-xs font-semibold hover:bg-amber-100">
+              className="shrink-0 px-3 py-1.5 rounded-lg border border-amber-300 bg-panel text-amber-800 text-xs font-semibold hover:bg-amber-100">
               Retry
             </button>
           </div>
         </div>
       )}
       {/* ── Campaign header ─────────────────────────────────────────────── */}
-      <div className="bg-white border border-slate-200 rounded-2xl p-6 animate-fade-in-up">
+      <div className="bg-panel border border-slate-200 rounded-2xl p-6 animate-fade-in-up">
         <div className="flex items-start justify-between gap-4">
           <div className="min-w-0">
             <div className="flex items-center gap-3 mb-1.5 flex-wrap">
@@ -423,7 +456,7 @@ export default function CampaignDetailPage() {
           <button
             onClick={runPipeline}
             disabled={!!actionLoading}
-            className="btn-brand px-4 py-2 rounded-lg text-sm font-semibold flex items-center gap-2 shrink-0"
+            className="btn-ai px-4 py-2 rounded-lg text-sm font-semibold flex items-center gap-2 shrink-0"
           >
             {actionLoading === "Full Pipeline" ? (
               <Loader2 size={14} className="animate-spin" />
@@ -439,11 +472,22 @@ export default function CampaignDetailPage() {
           <div className="mt-4 pt-4 border-t border-slate-100">
             <div className="flex items-center gap-2 text-sm text-slate-600 mb-2">
               <Loader2 size={13} className="animate-spin text-blue-500 flex-shrink-0" />
-              <span className="font-medium">{pipelineStep || "Pipeline running…"}</span>
-              <span className="text-slate-400 text-xs ml-auto">Takes several minutes</span>
+              <span className="font-medium">{pipelineSnapshot ? liveRun.headline : "Starting… waiting for the first update"}</span>
+              {liveRun.detail && liveRun.state === "running" && (
+                <span className="text-slate-400 text-xs ml-auto">{liveRun.detail}</span>
+              )}
             </div>
+            {liveRun.state === "stalled" && !stalledDismissed && (
+              <div className="mb-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800" role="alert">
+                <p>{liveRun.detail}</p>
+                <div className="mt-2 flex gap-2">
+                  <button type="button" onClick={() => setStalledDismissed(true)} className="underline">Keep waiting</button>
+                  <button type="button" onClick={runPipeline} className="underline">Re-run pipeline</button>
+                </div>
+              </div>
+            )}
             <div className="h-1.5 bg-slate-100 rounded-full overflow-hidden">
-              <div className="h-full bg-gradient-to-r from-blue-500 to-cyan-400 rounded-full
+              <div className="h-full bg-primary rounded-full
                               animate-pulse" style={{ width: "60%" }} />
             </div>
           </div>
@@ -475,13 +519,22 @@ export default function CampaignDetailPage() {
 
       {/* ── Tab content ─────────────────────────────────────────────────── */}
       <div className="animate-fade-in-up">
-        {tab === "overview" && <OverviewTab campaign={campaign} copies={copies} posts={posts} />}
+        {tab === "overview" && (
+          <>
+            <CampaignEditForm campaign={campaign} onSaved={(updated) => { setCampaign(updated); void load(); }} />
+            <OverviewTab campaign={campaign} copies={copies} posts={posts} />
+          </>
+        )}
         {tab === "poster" && (
           <PosterTab
             posters={posters} evaluations={evaluations} selectedPosterId={selectedPosterId}
             onSelect={setSelectedPosterId} feedback={feedback} campaignId={id}
             onGenerate={(language: string) => runAction("Poster Generation", async () => {
               const p = await api.posters.generate(id, 2, language);
+              if (p.length > 0 && p.every((poster) => isMockPoster(poster.provider))) {
+                // Mock posters are hidden (a 1x1 pixel is not a poster); do not report that as a success.
+                throw new Error("the mock image provider is active, so no real poster image was generated");
+              }
               setPosters((prev) => [
                 ...p.filter((poster) => !isMockPoster(poster.provider)),
                 ...prev.filter((poster) => !isMockPoster(poster.provider)),
@@ -537,10 +590,18 @@ export default function CampaignDetailPage() {
         {tab === "posting" && (
           <PostingTab posts={posts} campaignId={id} copies={copies} posters={posters}
             selectedPosterId={selectedPosterId}
-            onPost={(platforms, ad_copy_id, poster_id) =>
-              runAction("Post", () => api.posting.publishCampaign(id, { platforms, ad_copy_id, poster_id }))
+            onApproved={load}
+            onPost={(platforms, ad_copy_id, poster_id, scheduled_at) =>
+              runAction(scheduled_at ? "Schedule" : "Post", async () => {
+                const rows = await api.posting.publishCampaign(id, { platforms, ad_copy_id, poster_id, scheduled_at });
+                const failure = failedPublishMessage(rows);
+                if (failure) {
+                  await load(); // show the failed rows in the history before reporting
+                  throw new Error(failure);
+                }
+              })
             }
-            loading={actionLoading === "Post"}
+            loading={actionLoading === "Post" || actionLoading === "Schedule"}
           />
         )}
         {tab === "forecast" && (
@@ -586,7 +647,7 @@ function OverviewTab({ campaign, copies, posts }: {
   return (
     <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
       {/* Campaign details */}
-      <div className="bg-white border border-slate-200 rounded-xl p-5">
+      <div className="bg-panel border border-slate-200 rounded-xl p-5">
         <h3 className="text-xs font-semibold text-blue-600 uppercase tracking-widest mb-4">Campaign Details</h3>
         <div className="space-y-3">
           {fields.map(([k, v]) => (
@@ -600,7 +661,7 @@ function OverviewTab({ campaign, copies, posts }: {
 
       <div className="space-y-4">
         {/* Posts */}
-        <div className="bg-white border border-slate-200 rounded-xl p-5">
+        <div className="bg-panel border border-slate-200 rounded-xl p-5">
           <h3 className="text-xs font-semibold text-blue-600 uppercase tracking-widest mb-3">Published Posts</h3>
           {posts.length === 0 ? (
             <p className="text-sm text-slate-400 italic">No posts published yet</p>
@@ -619,7 +680,7 @@ function OverviewTab({ campaign, copies, posts }: {
         </div>
 
         {/* Ad copies summary */}
-        <div className="bg-white border border-slate-200 rounded-xl p-5">
+        <div className="bg-panel border border-slate-200 rounded-xl p-5">
           <h3 className="text-xs font-semibold text-blue-600 uppercase tracking-widest mb-2">Ad Copies</h3>
           {copies.length === 0 ? (
             <p className="text-sm text-slate-400 italic">No ad copy generated yet</p>
@@ -733,7 +794,7 @@ function PosterTab({ posters, evaluations, selectedPosterId, onSelect, feedback,
       )}
 
       {/* ── Brand Kit Panel ──────────────────────────────────────────── */}
-      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+      <div className="bg-panel border border-slate-200 rounded-xl overflow-hidden">
         <button
           onClick={() => { setShowKit((v) => !v); if (!showKit) loadKit(); }}
           className="w-full flex items-center justify-between px-5 py-3.5 text-sm font-medium
@@ -860,7 +921,7 @@ function PosterTab({ posters, evaluations, selectedPosterId, onSelect, feedback,
         <button
           onClick={() => onGenerate(language)}
           disabled={loading}
-          className="btn-brand px-5 py-2.5 rounded-xl text-sm font-semibold flex items-center gap-2"
+          className="btn-ai px-5 py-2.5 rounded-lg text-sm font-semibold flex items-center gap-2"
         >
           {loading ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />}
           Generate Posters + Evaluate
@@ -887,7 +948,7 @@ function PosterTab({ posters, evaluations, selectedPosterId, onSelect, feedback,
 
       {/* Posters list */}
       {!loading && posters.length === 0 && (
-        <div className="bg-white border-2 border-dashed border-slate-200 rounded-xl p-12 text-center">
+        <div className="bg-panel border-2 border-dashed border-slate-200 rounded-xl p-12 text-center">
           <ImageIcon size={32} className="text-slate-300 mx-auto mb-3" />
           <p className="text-slate-500 text-sm">No posters yet.</p>
           <p className="text-slate-400 text-xs mt-1">Click &quot;Generate Posters + Evaluate&quot; to create AI-generated marketing visuals.</p>
@@ -899,9 +960,10 @@ function PosterTab({ posters, evaluations, selectedPosterId, onSelect, feedback,
           {posters.map((p, i) => (
             <div
               key={p.id}
-              className="bg-white border border-slate-200 rounded-xl overflow-hidden p-5 animate-fade-in-up"
+              className="bg-panel border border-slate-200 rounded-xl overflow-hidden p-5 animate-fade-in-up"
               style={{ animationDelay: `${i * 80}ms` }}
             >
+              <HumanReviewNotice language={p.language} needsReview={p.needs_human_review} className="mb-3" />
               {/* Version header */}
               <div className="flex items-center justify-between mb-4 pb-3 border-b border-slate-100">
                 <div className="flex items-center gap-3">
@@ -919,7 +981,9 @@ function PosterTab({ posters, evaluations, selectedPosterId, onSelect, feedback,
                     Version {p.version}
                   </label>
                   {evaluations[p.id] && (
-                    <span className="text-xs text-slate-500">Score: {evaluations[p.id].overall_score}/100</span>
+                    <span className="text-xs text-slate-500">
+                      {evaluations[p.id].is_fallback ? "Unscored" : `Score: ${evaluations[p.id].overall_score}/100`}
+                    </span>
                   )}
                   {p.parent_poster_id && (
                     <span className="text-xs text-slate-400 bg-slate-100 px-2 py-0.5 rounded">
@@ -984,7 +1048,7 @@ function PosterTab({ posters, evaluations, selectedPosterId, onSelect, feedback,
 
       {/* Evaluation */}
       {selectedPosterId && evaluations[selectedPosterId] && (
-        <div className="bg-white border border-slate-200 rounded-xl p-6 mt-4 animate-fade-in-up">
+        <div className="bg-panel border border-slate-200 rounded-xl p-6 mt-4 animate-fade-in-up">
           <div className="flex items-center justify-between mb-4">
             <h3 className="text-sm font-semibold text-slate-800">
               Vision AI Evaluation Score
@@ -1027,7 +1091,7 @@ function PosterTab({ posters, evaluations, selectedPosterId, onSelect, feedback,
       )}
 
       {feedback.length > 0 && (
-        <div className="bg-white border border-slate-200 rounded-xl p-5 animate-fade-in-up">
+        <div className="bg-panel border border-slate-200 rounded-xl p-5 animate-fade-in-up">
           <h3 className="text-sm font-semibold text-slate-700 mb-3">Available Feedback</h3>
           <div className="space-y-2">
             {feedback.map((item) => (
@@ -1058,7 +1122,7 @@ function ForecastTab({ forecast, campaignId, onForecast, loading, runAction }: {
         <button
           onClick={() => runAction("Forecast", onForecast)}
           disabled={loading}
-          className="btn-brand px-4 py-2 rounded-lg text-sm font-semibold flex items-center gap-2"
+          className="btn-ai px-4 py-2 rounded-lg text-sm font-semibold flex items-center gap-2"
         >
           {loading ? <Loader2 size={14} className="animate-spin" /> : <TrendingUp size={14} />}
           Run LSTM Forecast (7-day)
@@ -1066,7 +1130,7 @@ function ForecastTab({ forecast, campaignId, onForecast, loading, runAction }: {
       </div>
 
       {!forecast ? (
-        <div className="bg-white border-2 border-dashed border-slate-200 rounded-xl p-12 text-center">
+        <div className="bg-panel border-2 border-dashed border-slate-200 rounded-xl p-12 text-center">
           <TrendingUp size={28} className="text-slate-300 mx-auto mb-3" />
           <p className="text-slate-500 text-sm">Click &quot;Run LSTM Forecast&quot; to generate engagement predictions.</p>
           <p className="text-slate-400 text-xs mt-1">
@@ -1074,7 +1138,7 @@ function ForecastTab({ forecast, campaignId, onForecast, loading, runAction }: {
           </p>
         </div>
       ) : (
-        <div className="bg-white border border-slate-200 rounded-xl p-6 animate-scale-up">
+        <div className="bg-panel border border-slate-200 rounded-xl p-6 animate-scale-up">
           <div className="flex items-center justify-between mb-4">
             <h3 className="text-sm font-semibold text-slate-800">Next 7 Days — LSTM Prediction</h3>
             <span className="text-xs text-amber-600 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-full font-medium">
@@ -1096,10 +1160,6 @@ function OptimizeTab({ optimization, campaignId, onOptimize, loading, runAction 
   onOptimize: () => Promise<void>;
   loading: boolean; runAction: (a: string, fn: () => Promise<unknown>) => void;
 }) {
-  const scores = optimization?.platform_scores
-    ? Object.entries(optimization.platform_scores).sort((a, b) => b[1] - a[1])
-    : [];
-
   return (
     <div className="space-y-5">
       <div className="flex justify-between items-center">
@@ -1110,7 +1170,7 @@ function OptimizeTab({ optimization, campaignId, onOptimize, loading, runAction 
         <button
           onClick={() => runAction("Optimize", onOptimize)}
           disabled={loading}
-          className="btn-brand px-4 py-2 rounded-lg text-sm font-semibold flex items-center gap-2"
+          className="btn-ai px-4 py-2 rounded-lg text-sm font-semibold flex items-center gap-2"
         >
           {loading ? <Loader2 size={14} className="animate-spin" /> : <Target size={14} />}
           Run Campaign Optimizer
@@ -1118,7 +1178,7 @@ function OptimizeTab({ optimization, campaignId, onOptimize, loading, runAction 
       </div>
 
       {!optimization ? (
-        <div className="bg-white border-2 border-dashed border-slate-200 rounded-xl p-12 text-center">
+        <div className="bg-panel border-2 border-dashed border-slate-200 rounded-xl p-12 text-center">
           <Target size={28} className="text-slate-300 mx-auto mb-3" />
           <p className="text-slate-500 text-sm">Click &quot;Run Campaign Optimizer&quot; to get Thompson Sampling recommendations.</p>
           <p className="text-slate-400 text-xs mt-1">
@@ -1126,56 +1186,8 @@ function OptimizeTab({ optimization, campaignId, onOptimize, loading, runAction 
           </p>
         </div>
       ) : (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-          {/* Recommendations */}
-          <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4 animate-fade-in-up">
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold text-slate-800">Recommendations</h3>
-              <span className="text-xs text-blue-600 bg-blue-50 border border-blue-200 px-2 py-0.5 rounded-full font-medium">
-                {optimization.source_type || "RECOMMENDATION"}
-              </span>
-            </div>
-            {[
-              ["Best Platform", optimization.recommended_platform,                                             "text-blue-700"],
-              ["Best Time",     optimization.recommended_time || "—",                                          "text-emerald-700"],
-              ["Rec. Budget",   optimization.recommended_budget ? `$${optimization.recommended_budget}` : "—", "text-amber-700"],
-              ["Confidence",    `${(optimization.confidence * 100).toFixed(1)}%`,                              "text-slate-700"],
-            ].map(([k, v, c]) => (
-              <div key={k} className="flex justify-between items-center py-2 border-b border-slate-100 last:border-0">
-                <span className="text-sm text-slate-500">{k}</span>
-                <span className={`text-sm font-semibold ${c}`}>{v}</span>
-              </div>
-            ))}
-            {optimization.reasoning && (
-              <p className="text-xs text-slate-500 bg-slate-50 rounded-lg px-3 py-2.5 leading-relaxed border border-slate-200">
-                {optimization.reasoning}
-              </p>
-            )}
-            <div className="text-[10px] text-slate-400 pt-1">
-              Algorithm: {optimization.algorithm || "Thompson Sampling"} · Policy: {optimization.policy_version || "—"}
-            </div>
-          </div>
-
-          {/* Platform scores */}
-          <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4 animate-fade-in-up">
-            <h3 className="text-sm font-semibold text-slate-800">Platform Scores</h3>
-            {scores.length === 0 ? (
-              <p className="text-sm text-slate-400 italic">No platform scores available</p>
-            ) : scores.map(([p, score]) => (
-              <div key={p}>
-                <div className="flex justify-between text-sm mb-1.5">
-                  <span className="text-slate-700 capitalize">{p}</span>
-                  <span className="text-slate-500 font-mono text-xs">{score.toFixed(1)}</span>
-                </div>
-                <div className="h-2 bg-slate-100 rounded-full overflow-hidden">
-                  <div
-                    className="h-full rounded-full bg-gradient-to-r from-blue-500 to-cyan-400"
-                    style={{ width: `${Math.min(score, 100)}%`, transition: "width 0.6s ease" }}
-                  />
-                </div>
-              </div>
-            ))}
-          </div>
+        <div className="bg-panel border border-slate-200 rounded-xl p-6">
+          <OptimizationResultView result={optimization} />
         </div>
       )}
     </div>

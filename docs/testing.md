@@ -68,6 +68,22 @@ cd frontend
 npm run test
 ```
 
+The browser regression starts isolated FastAPI and Next.js processes on loopback, uses a temporary
+SQLite database, and forces mock delivery. With the backend virtual environment installed, run
+`npx playwright install chromium` once and then `npm run test:e2e` from `frontend/`.
+Set `NEXMARKET_E2E_BROWSER=msedge` to use installed Edge, and `NEXMARKET_E2E_PYTHON` if the
+backend interpreter lives outside `backend/.venv`.
+
+For the full-quality multilingual poster check, run the existing benchmark from `backend/` in a
+separate GPU process with an empty output directory:
+
+```bash
+python benchmarks/poster_baseline.py --out /path/to/empty-output --only it_en,it_hi,it_ta,it_te
+```
+
+Review the saved posters against the brief, offer, script and readability. Compare the stage
+timings and evaluator scores with the visual review before enabling automated creative approval.
+
 Configured via `vitest.config.ts` (jsdom environment, `@/*` alias matching
 `tsconfig.json`) and `vitest.setup.ts` (`@testing-library/jest-dom`
 matchers). Tests live next to the component they cover, e.g.

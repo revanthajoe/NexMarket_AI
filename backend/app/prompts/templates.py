@@ -4,6 +4,8 @@ Keep all prompt text here — services import from this module.
 """
 from __future__ import annotations
 
+import re
+import unicodedata
 from typing import Optional
 
 
@@ -272,6 +274,9 @@ Priorities, in order:
 3. Use only relevant objects, people, and environments implied by the campaign.
 4. Leave clear text-safe areas for deterministic poster composition.
 5. Avoid generic website or brochure-template composition.
+6. Name a concrete product_category (e.g. "operating system software", "smart desk lamp", "running shoes").
+   For software, apps, operating systems or online services the primary subject is a device
+   (laptop, phone, monitor) showing an abstract interface; never paper, folders or stationery.
 
 Return exactly these JSON fields:
 {{
@@ -324,9 +329,13 @@ def _fallback_visual_design_spec(ctx: dict) -> dict:
     else:
         layout = "product_focus"
     product = _spec_text(ctx.get("product_name"), "product or service")
+    from app.services.ai.poster_generator import is_digital_product
+
+    digital = is_digital_product(product, str(ctx.get("description") or ""))
     return {
         "product": product,
-        "product_category": "campaign-relevant product or service",
+        # "campaign-relevant product or service" gave SDXL nothing to draw; name a real category.
+        "product_category": "software product" if digital else "consumer product",
         "campaign_goal": goal,
         "target_audience": _spec_text(ctx.get("target_audience"), "intended audience"),
         "visual_concept": f"Campaign-specific visual featuring {product} in a relevant context",
@@ -446,8 +455,10 @@ def build_brochure_prompt(
             "its matching *_local field."
         )
     else:
+        script = _POSTER_SCRIPTS.get(language, "")
+        script_hint = f" in {script.title()} script" if script else ""
         local_rule = (
-            f"Every *_local field must be written in {lang_name} script — a real "
+            f"Every *_local field must be written in {lang_name}{script_hint} — a real "
             f"translation of its English counterpart, not transliteration, and not English."
         )
 
@@ -565,6 +576,21 @@ def _fallback_spec(ctx: dict) -> dict:
     }
 
 
+_POSTER_SCRIPTS = {"hi": "DEVANAGARI", "mr": "DEVANAGARI", "ta": "TAMIL", "te": "TELUGU"}
+
+
+def _uses_script(text: str, expected: str) -> bool:
+    names = [unicodedata.name(char, "") for char in text if char.isalpha()]
+    return any(name.startswith(expected) for name in names) and all(
+        name.startswith((expected, "LATIN")) for name in names
+    )
+
+
+def _offer_numbers(text: str) -> list[str]:
+    digits = "".join(str(unicodedata.decimal(char)) if char.isdecimal() else char for char in text)
+    return re.findall(r"[0-9]+(?:[.,][0-9]+)*", digits)
+
+
 def normalize_brochure_spec(raw, ctx: Optional[dict] = None) -> dict:
     """
     Coerce a raw LLM response into the exact brochure spec contract.
@@ -647,7 +673,9 @@ def normalize_brochure_spec(raw, ctx: Optional[dict] = None) -> dict:
     why_local = (why_local + why_en[len(why_local):])[:WHY_ITEM_COUNT]
 
     if normalize_offer_text(ctx.get("offer", "")) and offer_en == _as_text(ctx.get("offer", ""), b["offer"]):
-        offer_en = offer_local = normalize_offer_text(ctx["offer"])
+        if offer_local == offer_en:
+            offer_local = normalize_offer_text(ctx["offer"])
+        offer_en = normalize_offer_text(ctx["offer"])
 
     headline_en = _as_text(headline_en, b["headline"])
     headline_local = _as_text(headline_local, b["headline"])
@@ -665,6 +693,33 @@ def normalize_brochure_spec(raw, ctx: Optional[dict] = None) -> dict:
     why_local = [_as_text(item, b["why_item"]) for item in why_local]
     why_en = [item for item in why_en if item][:WHY_ITEM_COUNT]
     why_local = [item for item in why_local if item][:WHY_ITEM_COUNT]
+
+    expected = _POSTER_SCRIPTS.get(ctx.get("language"))
+    supplied_offer = _as_text(normalize_offer_text(ctx.get("offer", "")), b["offer"])
+    supplied_numbers = _offer_numbers(supplied_offer)
+    if supplied_numbers and _offer_numbers(offer_en) != supplied_numbers:
+        offer_en = supplied_offer
+        used_fallback = True
+    if expected:
+        if headline_local and not _uses_script(headline_local, expected):
+            headline_local = headline_en
+            used_fallback = True
+        if offer_local and (not _uses_script(offer_local, expected) or (
+            supplied_numbers and _offer_numbers(offer_local) != supplied_numbers
+        )):
+            offer_local = supplied_offer or offer_en
+            used_fallback = True
+        if not _uses_script(subheadline_local, expected):
+            subheadline_local = subheadline_en
+        if not _uses_script(why_title_local, expected):
+            why_title_local = why_title_en
+        for feature in features:
+            if not _uses_script(feature["label_local"], expected):
+                feature["label_local"] = feature["label_en"]
+        why_local = [
+            local if _uses_script(local, expected) else english
+            for english, local in zip(why_en, why_local)
+        ]
 
     return {
         "language":           ctx.get("language", "en"),

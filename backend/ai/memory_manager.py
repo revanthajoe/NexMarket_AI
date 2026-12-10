@@ -10,8 +10,10 @@ Public API:
 """
 from __future__ import annotations
 
+import ctypes
 import gc
 import logging
+import sys
 from typing import Any
 
 import torch
@@ -59,6 +61,12 @@ def purge(*objects: Any) -> None:
     gc.collect()
     gc.collect()
 
+    # 5. Hand the freed CPU heap back to the OS. gc.collect() frees the weights inside glibc's allocator, but glibc
+    #    keeps those pages mapped, so after unloading SDXL the process still holds ~7 GB. In a memory-limited
+    #    container (Docker Desktop VM ~8 GB) the next model load then pushes the cgroup past its limit and the
+    #    kernel OOM-kills the API. Measured: 6853 MiB resident after unload, 727 MiB after malloc_trim.
+    _release_heap_to_os()
+
     _log_vram_internal()
 
 
@@ -87,6 +95,17 @@ def vram_allocated_gb() -> float:
 
 
 # ── Internal ──────────────────────────────────────────────────────────────────
+
+def _release_heap_to_os() -> None:
+    """Return free heap pages to the OS (glibc `malloc_trim`). No-op where unavailable; never raises."""
+    if not sys.platform.startswith("linux"):
+        return
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        # musl/other libc without malloc_trim: nothing to release, and failing a model unload over it would be worse.
+        logger.debug("malloc_trim unavailable", exc_info=True)
+
 
 def _log_vram_internal(label: str = "") -> None:
     if not device_manager.info.has_cuda:

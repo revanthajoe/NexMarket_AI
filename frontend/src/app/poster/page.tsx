@@ -1,5 +1,7 @@
 "use client";
 
+import { HumanReviewNotice } from "@/components/ui/HumanReviewNotice";
+import { humanReview, languageLabel } from "@/lib/humanReview";
 import { parseApiDate } from "@/lib/datetime";
 import { useEffect, useState } from "react";
 import toast from "react-hot-toast";
@@ -57,7 +59,7 @@ function PosterImage({
         className="w-full h-auto object-contain transition-transform duration-500 group-hover:scale-105"
         onError={() => setErrored(true)}
       />
-      <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-transparent opacity-0
+      <div className="absolute inset-0 bg-ink/50 opacity-0
                       group-hover:opacity-100 transition-opacity duration-300 flex flex-col justify-end p-4">
         <p className="text-xs text-white line-clamp-2">{alt}</p>
       </div>
@@ -74,12 +76,24 @@ export default function PosterGalleryPage() {
   const [evaluations, setEvaluations] = useState<Record<string, PosterEvaluation>>({});
   const [lightbox, setLightbox] = useState<string | null>(null);
   const [language, setLanguage] = useState("en");
+  const [campaignsError, setCampaignsError] = useState<string | null>(null);
+  const [postersError, setPostersError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!lightbox) return;
+    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") setLightbox(null); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [lightbox]);
 
   useEffect(() => {
     api.campaigns.list().then((res) => {
       setCampaigns(res);
       if (res.length > 0) setSelectedCampaign(res[0].id);
-    }).catch(() => {});
+    }).catch((err: unknown) => {
+      setCampaignsError(err instanceof Error ? err.message : "Failed to load campaigns");
+      toast.error("Failed to load campaigns");
+    });
   }, []);
 
   useEffect(() => {
@@ -92,6 +106,7 @@ export default function PosterGalleryPage() {
   useEffect(() => {
     if (!selectedCampaign) return;
     setLoading(true);
+    setPostersError(null);
     let cancelled = false;
     api.posters.getByCampaign(selectedCampaign)
       .then(async (items) => {
@@ -110,7 +125,13 @@ export default function PosterGalleryPage() {
         }
         setEvaluations((prev) => ({ ...stored, ...prev }));
       })
-      .catch(() => toast.error("Failed to load posters"))
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        // Do not keep showing the previous campaign's posters under this campaign's name.
+        setPosters([]);
+        setPostersError(err instanceof Error ? err.message : "Failed to load posters");
+        toast.error("Failed to load posters");
+      })
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
   }, [selectedCampaign]);
@@ -157,7 +178,7 @@ export default function PosterGalleryPage() {
       </div>
 
       {/* Controls */}
-      <div className="bg-white border border-slate-200 rounded-2xl p-5 animate-fade-in-up">
+      <div className="bg-panel border border-slate-200 rounded-2xl p-5 animate-fade-in-up">
         <div className="grid grid-cols-1 md:grid-cols-[minmax(220px,1fr)_auto_minmax(180px,1fr)] gap-4 items-end">
           <div className="min-w-0 space-y-1.5">
             <label htmlFor="poster-campaign" className="text-xs font-semibold text-slate-500 uppercase tracking-wide">
@@ -170,14 +191,14 @@ export default function PosterGalleryPage() {
               value={selectedCampaign}
               onChange={(e) => setSelectedCampaign(e.target.value)}
             >
-              {campaigns.length === 0 && <option value="">No campaigns available</option>}
+              {campaigns.length === 0 && <option value="">{campaignsError ? "Could not load campaigns" : "No campaigns available"}</option>}
               {campaigns.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
             </select>
           </div>
           <button
             onClick={handleGenerate}
             disabled={generating || !selectedCampaign}
-            className="btn-brand px-6 py-2.5 rounded-xl font-semibold flex items-center justify-center gap-2 w-full md:w-auto whitespace-nowrap"
+            className="btn-ai px-6 py-2.5 rounded-lg font-semibold flex items-center justify-center gap-2 w-full md:w-auto whitespace-nowrap"
           >
             {generating ? <Loader2 size={15} className="animate-spin" /> : <Zap size={15} />}
             Generate New Visual
@@ -195,11 +216,16 @@ export default function PosterGalleryPage() {
         </div>
       </div>
 
+      {(() => {
+        const flagged = posters.map((p) => humanReview({ language: p.language ?? p.metadata_?.language, needsReview: p.needs_human_review })).find((r) => r.needed);
+        return flagged ? <HumanReviewNotice language={flagged.language} needsReview /> : null;
+      })()}
+
       {/* Gallery */}
       {loading ? (
         <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-5">
           {Array.from({ length: 4 }).map((_, i) => (
-            <div key={i} className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div key={i} className="bg-panel border border-slate-200 rounded-xl overflow-hidden">
               <div className="aspect-[3/4] shimmer" />
               <div className="p-4 space-y-2">
                 <div className="h-3 w-24 rounded shimmer" />
@@ -208,8 +234,12 @@ export default function PosterGalleryPage() {
             </div>
           ))}
         </div>
+      ) : campaignsError || postersError ? (
+        <div role="alert" className="bg-rose-50 border border-rose-200 rounded-xl p-8 text-center text-sm text-rose-700">
+          {campaignsError ? "Could not load campaigns" : "Could not load posters"}: {campaignsError || postersError}
+        </div>
       ) : posters.length === 0 ? (
-        <div className="bg-white border-2 border-dashed border-slate-200 rounded-xl p-16 text-center animate-fade-in-up">
+        <div className="bg-panel border-2 border-dashed border-slate-200 rounded-xl p-16 text-center animate-fade-in-up">
           <ImageIcon size={36} className="text-slate-300 mx-auto mb-4" />
           <p className="text-slate-500 font-medium">No posters generated for this campaign yet.</p>
           <p className="text-slate-400 text-xs mt-1">Use &quot;Generate New Visual&quot; to create AI marketing posters.</p>
@@ -221,7 +251,7 @@ export default function PosterGalleryPage() {
             return (
               <div
                 key={p.id}
-                className="bg-white border border-slate-200 rounded-xl overflow-hidden
+                className="bg-panel border border-slate-200 rounded-xl overflow-hidden
                            hover:shadow-card-hover hover:-translate-y-0.5 transition-all duration-150 animate-fade-in-up"
                 style={{ animationDelay: `${i * 60}ms` }}
               >
@@ -229,13 +259,21 @@ export default function PosterGalleryPage() {
                   src={p.image_url}
                   provider={p.provider}
                   alt={p.prompt_used || "AI Poster"}
-                  onClick={() => setLightbox(p.image_url)}
+                  onClick={() => setLightbox(getPosterImageUrl(p.image_url))}
                 />
                 <div className="p-4 space-y-3">
                   <div className="flex items-center justify-between">
                     <span className="text-xs text-slate-400 font-mono">provider: {p.provider}</span>
                     <span className="text-xs text-slate-400">{parseApiDate(p.created_at).toLocaleDateString()}</span>
                   </div>
+                  {(() => {
+                    const r = humanReview({ language: p.language ?? p.metadata_?.language, needsReview: p.needs_human_review });
+                    return r.needed ? (
+                      <span className="inline-block text-[10px] font-semibold text-amber-800 bg-amber-50 border border-amber-300 rounded px-1.5 py-0.5">
+                        Needs human review{r.language ? ` (${languageLabel(r.language)})` : ""}
+                      </span>
+                    ) : null;
+                  })()}
 
                   {!ev ? (
                     <button
@@ -286,6 +324,9 @@ export default function PosterGalleryPage() {
       {/* Lightbox */}
       {lightbox && (
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Poster preview"
           className="fixed inset-0 z-[100] flex items-center justify-center bg-black/75 backdrop-blur-sm"
           onClick={() => setLightbox(null)}
         >

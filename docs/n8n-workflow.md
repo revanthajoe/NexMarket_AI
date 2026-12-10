@@ -6,14 +6,14 @@ credential and published) every time the n8n container starts.
 
 | | Workflow | Triggers | What it does |
 |---|---|---|---|
-| **A** | `campaign_pipeline.json` | webhook `POST /webhook/nexmarket-campaign` | create (poster, evaluate, ad copy, optimize) → poll until `ready` → publish → poll until `posted` → wait 5 min → analytics → learning steps. Times out / fails with a visible error. |
+| **A** | `campaign_pipeline.json` | webhook `POST /webhook/nexmarket-campaign` | Dispatch the requested steps to FastAPI once and poll the accepted run ID until completion or failure. |
 | **B** | `automatic_posting.json` | every minute; webhook `nexmarket-posting-run` | `POST /posting/scheduled/run` publishes posts whose time has come |
 | **C** | `analytics_processing.json` | every 15 min; webhook `nexmarket-analytics-run` | for every `posted` campaign: sync platform metrics, then run `analytics, sentiment, lead_prediction, forecast, reward_sync` |
-| **D** | `reporting.json` | daily 08:00 UTC; webhook `nexmarket-report-run` | for every `posted` campaign: fetch `/analytics/{id}/report`, build a digest, send it to the notification webhook if one is configured |
+| **D** | `reporting.json` | daily 08:00 local time (`NEXMARKET_TIMEZONE`, default Asia/Kolkata; the digest date is in that zone too); webhook `nexmarket-report-run` | for every `posted` campaign: fetch `/analytics/{id}/report`, build a digest, send it to the notification webhook if one is configured |
 | **E** | `error_handler.json` | n8n Error Trigger | A–D name it as their error workflow; formats the failure and sends it to the notification webhook if configured |
 
 The backend and the worker already run a scheduler and a metrics loop. B and C drive the same idempotent
-endpoints (the scheduler claims each due post atomically; metrics are upserted per campaign/platform/day), so
+endpoints (the scheduler claims each due post atomically and metrics are upserted per post and UTC day), so
 running both is harmless. Use either, or both.
 
 ## How it is wired
@@ -27,8 +27,13 @@ running both is harmless. Use either, or both.
   up after 5 s; a webhook that answered only at the end made it time out and then start a *second*, local run.
   Outcomes now show as n8n executions: a stalled stage ends in a red "… Timed Out" / "… Failed" node, which also
   fires workflow E.
-* **Hand-off.** `POST /api/v1/n8n/trigger/campaign` without an `execution_id` forwards to the webhook; if n8n is
-  unreachable the backend runs the pipeline itself.
+* **Hand-off.** `POST /api/v1/n8n/trigger/campaign` reserves a run ID and forwards the exact steps to n8n.
+  If the hand-off fails, the local worker may start the same reservation. Only one dispatcher can claim it.
+  Poll `GET /api/v1/n8n/status/{campaign_id}?run_id=…` to see the run state. Finished runs remain
+  available by ID after a later run starts. An unknown or superseded unfinished run returns 409.
+* Live automation matches a stored approval to the exact poster, caption, and platform.
+  Use **Approve for automation** in the campaign Posting tab. Approval queues the selected creative if
+  the campaign has a future schedule.
 * Re-running analytics/learning steps never un-publishes a campaign (`posted` stays `posted`).
 
 ## Configuration

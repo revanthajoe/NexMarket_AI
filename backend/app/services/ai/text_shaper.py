@@ -86,11 +86,36 @@ def has_tamil(text: str) -> bool:
     return any("\u0b80" <= ch <= "\u0bff" for ch in text)
 
 
+# Indic scripts the poster languages need, each with its own vendored Noto face. Only Tamil used to be
+# vendored, so Hindi and Marathi (Devanagari) and Telugu rendered as tofu boxes on every poster.
+_SCRIPT_FONTS = (
+    ("\u0900", "\u097f", "NotoSansDevanagari"),   # Hindi, Marathi
+    ("\ua8e0", "\ua8ff", "NotoSansDevanagari"),   # Devanagari Extended
+    ("\u0b80", "\u0bff", "NotoSansTamil"),
+    ("\u0c00", "\u0c7f", "NotoSansTelugu"),
+)
+
+
+def script_font_family(text: str) -> str | None:
+    """The Noto family for the first Indic character in `text`, or None for Latin-only text."""
+    for ch in text:
+        for low, high, family in _SCRIPT_FONTS:
+            if low <= ch <= high:
+                return family
+    return None
+
+
+def needs_script_font(text: str) -> bool:
+    """True when `text` contains a script the Latin face cannot draw."""
+    return script_font_family(text) is not None
+
+
 def font_for_text(text: str, bold: bool = False) -> str:
     """Pick the vendored font that can actually render `text`."""
-    if has_tamil(text):
-        primary  = FONT_TAMIL_BOLD if bold else FONT_TAMIL_REGULAR
-        fallback = _SYS_FALLBACK_TAMIL
+    family = script_font_family(text)
+    if family:
+        primary  = _FONT_DIR / f"{family}-{'Bold' if bold else 'Regular'}.ttf"
+        fallback = _SYS_FALLBACK_TAMIL   # Nirmala UI covers Devanagari, Tamil and Telugu
     else:
         primary  = FONT_LATIN_BOLD if bold else FONT_LATIN_REGULAR
         fallback = _SYS_FALLBACK_LATIN

@@ -40,6 +40,8 @@ async def create_forecast(
             "shares": e.shares,
             "comments": e.comments,
             "ctr": e.ctr,
+            "impressions": e.impressions,
+            "clicks": e.clicks,
             "reach": e.reach,
             "source_type": e.source_type,
             "event_date": e.event_date,

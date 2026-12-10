@@ -15,6 +15,13 @@ ARG TORCH_INDEX_URL=https://download.pytorch.org/whl/cpu
 COPY requirements.txt constraints.txt ./
 RUN pip install --no-cache-dir torch==2.1.2 torchvision==0.16.2 --index-url ${TORCH_INDEX_URL}     && pip install --no-cache-dir -r requirements.txt -c constraints.txt
 
+# GPU builds only (docker-compose.gpu.yml): CUDA runtime libs bitsandbytes needs and the torch wheel does not ship.
+# Empty by default, so the CPU image is unchanged. The nvidia wheels install under site-packages/nvidia/*/lib, which
+# the loader does not search, so they are registered with ldconfig (together with torch/lib, which holds the bundled cuBLAS bitsandbytes also links).
+ARG CUDA_RUNTIME_REQUIREMENTS=""
+COPY requirements-cuda.tx[t] ./
+RUN if [ -n "$CUDA_RUNTIME_REQUIREMENTS" ]; then         pip install --no-cache-dir --no-deps -r "$CUDA_RUNTIME_REQUIREMENTS"         && echo "/usr/local/lib/python3.11/site-packages/torch/lib" > /etc/ld.so.conf.d/nexmarket-cuda.conf         && for d in cuda_runtime cusparse nvjitlink; do echo "/usr/local/lib/python3.11/site-packages/nvidia/$d/lib" >> /etc/ld.so.conf.d/nexmarket-cuda.conf; done         && ldconfig;     fi
+
 COPY . .
 
 RUN mkdir -p assets/posters ml/lstm ml/xgboost_model

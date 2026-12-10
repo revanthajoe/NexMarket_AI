@@ -19,7 +19,7 @@ export default function LeadsAndSentimentPage() {
           Intelligence Hub
         </h1>
         <p className="text-slate-500 mt-1.5 text-sm">
-          Lead Scoring (XGBoost) and Customer Sentiment Analysis (DistilBERT)
+          Lead Scoring (XGBoost) and Multilingual Customer Sentiment (XLM-RoBERTa)
         </p>
       </div>
 
@@ -36,7 +36,7 @@ export default function LeadsAndSentimentPage() {
                   : "text-slate-500 border-transparent hover:text-slate-800"
               }`}
             >
-              {t === "leads" ? "XGBoost Lead Scoring" : "DistilBERT Sentiment Analysis"}
+              {t === "leads" ? "XGBoost Lead Scoring" : "Sentiment Analysis"}
             </button>
           ))}
         </div>
@@ -53,10 +53,11 @@ function LeadScoringSection() {
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<LeadScore | null>(null);
   const [unavailable, setUnavailable] = useState(false);
+  const [campaignsError, setCampaignsError] = useState<string | null>(null);
 
   const [form, setForm] = useState({
     campaign_id: "",
-    lead_identifier: "manual-lead",
+    lead_identifier: "",
     clicks: 12,
     views: 45,
     time_spent_seconds: 120,
@@ -68,7 +69,10 @@ function LeadScoringSection() {
   });
 
   useEffect(() => {
-    api.campaigns.list().then(setCampaigns).catch(() => {});
+    api.campaigns.list().then(setCampaigns).catch((err: unknown) => {
+      setCampaignsError(err instanceof Error ? err.message : "Failed to load campaigns");
+      toast.error("Failed to load campaigns");
+    });
     api.posting.integrationsStatus().then((integrations) => {
       const available = Object.entries(integrations as Record<string, IntegrationStatus>)
         .filter(([, integration]) => integration.mode === "mock" || integration.configured)
@@ -91,10 +95,11 @@ function LeadScoringSection() {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!form.campaign_id) { toast.error("Please select a campaign"); return; }
+    if (!form.lead_identifier.trim()) { toast.error("Enter a lead reference"); return; }
     setLoading(true);
     setUnavailable(false);
     try {
-      const res = await api.leads.predict(form);
+      const res = await api.leads.predict({ ...form, lead_identifier: form.lead_identifier.trim() });
       setResult(res);
       toast.success("Lead scored successfully");
     } catch (err: unknown) {
@@ -108,6 +113,7 @@ function LeadScoringSection() {
 
   const set = (k: string, v: unknown) => setForm((f) => ({ ...f, [k]: v }));
 
+  const unvalidated = result ? result.validated_on_real_data !== true : false;
   const CATEGORY_STYLES: Record<string, string> = {
     hot:  "text-rose-700 bg-rose-50 border-rose-200",
     warm: "text-amber-700 bg-amber-50 border-amber-200",
@@ -121,16 +127,22 @@ function LeadScoringSection() {
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-      <div className="bg-white border border-slate-200 rounded-2xl p-6">
+      <div className="bg-panel border border-slate-200 rounded-2xl p-6">
         <h2 className="text-base font-semibold text-slate-800 mb-4">Input Lead Metrics</h2>
         <form onSubmit={handleSubmit} className="space-y-4">
           <div className="space-y-1.5">
             <label htmlFor="lead-campaign" className="text-xs font-semibold text-slate-500 uppercase tracking-wide">Campaign</label>
             <select id="lead-campaign" name="lead-campaign" className="input-dark" value={form.campaign_id} onChange={(e) => set("campaign_id", e.target.value)}>
+              {campaigns.length === 0 && <option value="">{campaignsError ? "Could not load campaigns" : "No campaigns available"}</option>}
               {campaigns.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
             </select>
           </div>
 
+          <label className="block text-xs font-semibold text-slate-500 uppercase tracking-wide">
+            Lead reference
+            <input name="lead-reference" className="input-dark mt-1.5" required maxLength={255}
+              placeholder="CRM lead ID" value={form.lead_identifier} onChange={(e) => set("lead_identifier", e.target.value)} />
+          </label>
           <div className="grid grid-cols-2 gap-3">
             {[
               { id: "lead-clicks", key: "clicks", label: "Clicks", type: "number" },
@@ -176,14 +188,14 @@ function LeadScoringSection() {
           </div>
 
           <button type="submit" disabled={loading || !form.campaign_id}
-            className="btn-brand w-full py-2.5 rounded-xl font-semibold flex justify-center items-center gap-2 mt-2">
+            className="btn-ai w-full py-2.5 rounded-lg font-semibold flex justify-center items-center gap-2 mt-2">
             {loading ? <Loader2 size={16} className="animate-spin" /> : <Activity size={16} />}
             Predict Lead Score
           </button>
         </form>
       </div>
 
-      <div className="bg-white border border-slate-200 rounded-2xl p-6">
+      <div className="bg-panel border border-slate-200 rounded-2xl p-6">
         <h2 className="text-base font-semibold text-slate-800 mb-4">XGBoost Prediction</h2>
         {!result ? (
           <div className="h-48 flex flex-col items-center justify-center text-slate-400 text-sm border-2 border-dashed border-slate-200 rounded-xl gap-2">
@@ -195,29 +207,38 @@ function LeadScoringSection() {
             <div className="text-xs uppercase tracking-wide text-amber-700 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-full inline-block font-semibold">
               <ProvenanceBadge value={result.source_type} />
             </div>
+            {unvalidated && (
+              <p role="note" className="text-sm text-amber-900 bg-amber-50 border border-amber-300 rounded-lg px-3 py-2">
+                <strong>Indicative only, not a reliable score.</strong> This model was not trained on your real
+                conversions and ignores device, age, source and location. Do not act on the category or
+                percentage. Record the outcome below; once enough real outcomes exist the model can be retrained.
+              </p>
+            )}
 
             <div className="flex items-center gap-6">
               <div className="text-center">
                 <div className={`text-5xl font-bold ${
+                  unvalidated ? "text-slate-400" :
                   result.category === "hot" ? "text-rose-600" :
                   result.category === "warm" ? "text-amber-600" : "text-blue-600"
                 }`}>
                   {Math.round(result.score)}
                 </div>
-                <div className="text-xs text-slate-400 mt-1 uppercase tracking-wider font-medium">Lead Score</div>
+                <div className="text-xs text-slate-400 mt-1 uppercase tracking-wider font-medium">{unvalidated ? "Indicative score" : "Lead Score"}</div>
               </div>
               <div className="flex-1">
                 <div className="flex justify-between items-center mb-2">
-                  <span className={`text-sm font-semibold px-3 py-1 rounded-full border ${CATEGORY_STYLES[result.category] || CATEGORY_STYLES.cold} capitalize`}>
-                    {result.category} Lead
+                  <span className={`text-sm font-semibold px-3 py-1 rounded-full border ${unvalidated ? "text-slate-500 bg-slate-50 border-slate-200 border-dashed" : (CATEGORY_STYLES[result.category] || CATEGORY_STYLES.cold)} capitalize`}>
+                    {unvalidated ? `Indicative: ${result.category}` : `${result.category} Lead`}
                   </span>
-                  <span className="text-sm font-semibold text-blue-600">
-                    {(result.purchase_probability * 100).toFixed(1)}% probability
+                  <span className={`text-sm font-semibold ${unvalidated ? "text-slate-500" : "text-blue-600"}`}>
+                    {(result.purchase_probability * 100).toFixed(1)}% {unvalidated ? "model output (uncalibrated)" : "probability"}
                   </span>
                 </div>
                 <div className="h-3 bg-slate-100 rounded-full overflow-hidden">
                   <div
                     className={`h-full rounded-full transition-all duration-1000 ${
+                      unvalidated ? "bg-slate-400" :
                       result.category === "hot" ? "bg-rose-500" :
                       result.category === "warm" ? "bg-amber-500" : "bg-blue-500"
                     }`}
@@ -226,6 +247,11 @@ function LeadScoringSection() {
                 </div>
               </div>
             </div>
+
+            {result.id && (
+              <LeadOutcome leadId={result.id} converted={result.converted ?? null}
+                onRecorded={(converted) => setResult({ ...result, converted })} />
+            )}
 
             {result.feature_importance && (
               <div className="pt-4 border-t border-slate-100">
@@ -240,7 +266,7 @@ function LeadScoringSection() {
                           <span className="text-slate-400 font-mono text-xs">{percentage.toFixed(1)}%</span>
                         </div>
                         <div className="h-2 bg-slate-100 rounded-full overflow-hidden">
-                          <div className="h-full bg-gradient-to-r from-violet-500 to-blue-400 rounded-full" style={{ width: `${percentage}%` }} />
+                          <div className="h-full bg-primary rounded-full" style={{ width: `${percentage}%` }} />
                         </div>
                       </div>
                     );
@@ -264,12 +290,16 @@ function SentimentSection() {
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<SentimentBatchResponse | null>(null);
   const [unavailable, setUnavailable] = useState(false);
+  const [campaignsError, setCampaignsError] = useState<string | null>(null);
 
   useEffect(() => {
     api.campaigns.list().then((items) => {
       setCampaigns(items);
       if (items.length > 0) setCampaignId(items[0].id);
-    }).catch(() => {});
+    }).catch((err: unknown) => {
+      setCampaignsError(err instanceof Error ? err.message : "Failed to load campaigns");
+      toast.error("Failed to load campaigns");
+    });
   }, []);
 
   useEffect(() => {
@@ -322,11 +352,11 @@ function SentimentSection() {
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-      <div className="bg-white border border-slate-200 rounded-2xl p-6">
+      <div className="bg-panel border border-slate-200 rounded-2xl p-6">
         <h2 className="text-base font-semibold text-slate-800 mb-4">Analyze Customer Feedback</h2>
         <div className="space-y-4">
           <select className="input-dark" value={campaignId} onChange={(e) => setCampaignId(e.target.value)} aria-label="Campaign">
-            {campaigns.length === 0 && <option value="">No campaigns available</option>}
+            {campaigns.length === 0 && <option value="">{campaignsError ? "Could not load campaigns" : "No campaigns available"}</option>}
             {campaigns.map((campaign) => <option key={campaign.id} value={campaign.id}>{campaign.name}</option>)}
           </select>
           <div className="space-y-1.5">
@@ -349,20 +379,20 @@ function SentimentSection() {
             </p>
           </div>
           <button onClick={handleAnalyze} disabled={loading}
-            className="btn-brand w-full py-2.5 rounded-xl font-semibold flex justify-center items-center gap-2">
+            className="btn-ai w-full py-2.5 rounded-lg font-semibold flex justify-center items-center gap-2">
             {loading ? <Loader2 size={16} className="animate-spin" /> : <MessageSquare size={16} />}
-            Analyze with DistilBERT
+            Analyze Sentiment
           </button>
         </div>
       </div>
 
-      <div className="bg-white border border-slate-200 rounded-2xl p-6">
+      <div className="bg-panel border border-slate-200 rounded-2xl p-6">
         <h2 className="text-base font-semibold text-slate-800 mb-4">Sentiment Results</h2>
         {!result ? (
           <div className="h-48 flex flex-col items-center justify-center text-slate-400 text-sm border-2 border-dashed border-slate-200 rounded-xl gap-2">
             <MessageSquare size={24} className="text-slate-300" />
             {unavailable
-              ? "UNAVAILABLE: DistilBERT sentiment model is unavailable"
+              ? "UNAVAILABLE: sentiment model is unavailable"
               : comments.length ? "Run analysis to see model output" : "WAITING: no eligible ACTUAL comments"}
           </div>
         ) : (
@@ -405,6 +435,38 @@ function SentimentSection() {
           </div>
         )}
       </div>
+    </div>
+  );
+}
+
+
+/** Real outcome capture: these ACTUAL labels are what the lead model should be retrained on. */
+function LeadOutcome({ leadId, converted, onRecorded }: {
+  leadId: string; converted: boolean | null; onRecorded: (converted: boolean) => void;
+}) {
+  const [saving, setSaving] = useState(false);
+  async function record(value: boolean) {
+    setSaving(true);
+    try {
+      await api.leads.recordOutcome(leadId, value);
+      onRecorded(value);
+      toast.success("Outcome recorded");
+    } catch {
+      toast.error("Could not record the outcome");
+    } finally {
+      setSaving(false);
+    }
+  }
+  return (
+    <div className="flex flex-wrap items-center gap-2 pt-1">
+      <span className="text-xs font-semibold text-slate-500 uppercase tracking-wide">Did this lead convert?</span>
+      <button className="btn-secondary px-3 py-1.5 text-xs" disabled={saving} aria-pressed={converted === true}
+        onClick={() => record(true)}>Yes, converted</button>
+      <button className="btn-secondary px-3 py-1.5 text-xs" disabled={saving} aria-pressed={converted === false}
+        onClick={() => record(false)}>No</button>
+      {converted !== null && (
+        <span className="text-xs text-slate-600">Recorded: {converted ? "converted" : "not converted"}</span>
+      )}
     </div>
   );
 }

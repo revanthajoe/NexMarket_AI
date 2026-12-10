@@ -44,7 +44,7 @@ export default function ProfilePage() {
         <p className="text-slate-500 mt-1.5 text-sm">Manage your account details.</p>
       </div>
 
-      <form onSubmit={saveProfile} className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
+      <form onSubmit={saveProfile} className="bg-panel border border-slate-200 rounded-xl p-6 space-y-5">
         <label className="block space-y-1.5">
           <span className="text-sm font-medium text-slate-700">Name</span>
           <input

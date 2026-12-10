@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { useThemeColors, chartAxisFor } from "@/lib/theme";
 import {
   AreaChart, Area, XAxis, YAxis, CartesianGrid,
   Tooltip, ResponsiveContainer,
@@ -16,6 +17,8 @@ interface EngagementChartProps {
 }
 
 export function EngagementChart({ days = 14, campaignId, refreshKey = 0 }: EngagementChartProps) {
+  const theme = useThemeColors();
+  const chartAxis = chartAxisFor(theme);
   const [data, setData] = useState<EngagementPoint[] | null>(null);
   const [failed, setFailed] = useState(false);
 
@@ -31,7 +34,7 @@ export function EngagementChart({ days = 14, campaignId, refreshKey = 0 }: Engag
 
   if (failed) {
     return (
-      <div className="h-[220px] flex items-center justify-center text-xs text-slate-500">
+      <div className="h-[220px] flex items-center justify-center text-xs text-ink-muted">
         Could not load engagement data.
       </div>
     );
@@ -44,8 +47,8 @@ export function EngagementChart({ days = 14, campaignId, refreshKey = 0 }: Engag
   if (data.length === 0) {
     return (
       <div className="h-[220px] flex flex-col items-center justify-center gap-1 text-center px-6">
-            <p className="text-sm text-slate-600">No ACTUAL engagement data yet</p>
-            <p className="text-xs text-slate-500">
+            <p className="text-sm text-ink">No ACTUAL engagement data yet</p>
+            <p className="text-xs text-ink-muted">
           Metrics appear here once published posts start reporting analytics.
         </p>
       </div>
@@ -57,23 +60,23 @@ export function EngagementChart({ days = 14, campaignId, refreshKey = 0 }: Engag
       <AreaChart data={data}>
         <defs>
           <linearGradient id="colorLikes" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="5%"  stopColor="#3b82c4" stopOpacity={0.28} />
-            <stop offset="95%" stopColor="#3b82c4" stopOpacity={0} />
+            <stop offset="5%"  stopColor={theme.primary} stopOpacity={0.22} />
+            <stop offset="95%" stopColor={theme.primary} stopOpacity={0} />
           </linearGradient>
           <linearGradient id="colorReach" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="5%"  stopColor="#e7bd58" stopOpacity={0.3} />
-            <stop offset="95%" stopColor="#e7bd58" stopOpacity={0} />
+            <stop offset="5%"  stopColor={theme.accent} stopOpacity={0.18} />
+            <stop offset="95%" stopColor={theme.accent} stopOpacity={0} />
           </linearGradient>
         </defs>
-        <CartesianGrid strokeDasharray="3 3" stroke="#d7e4ec" />
-        <XAxis dataKey="date" tick={{ fill: "#64748b", fontSize: 11 }} axisLine={false} tickLine={false} />
-        <YAxis tick={{ fill: "#64748b", fontSize: 11 }} axisLine={false} tickLine={false} />
+        <CartesianGrid strokeDasharray="3 3" stroke={chartAxis.grid} />
+        <XAxis dataKey="date" tick={{ fill: chartAxis.stroke, fontSize: 11 }} axisLine={false} tickLine={false} />
+        <YAxis tick={{ fill: chartAxis.stroke, fontSize: 11 }} axisLine={false} tickLine={false} />
         <Tooltip
-          contentStyle={{ background: "#ffffff", border: "1px solid #d7e4ec", borderRadius: 8 }}
-          labelStyle={{ color: "#536b7a" }}
+          contentStyle={{ background: theme.panel, border: `1px solid ${theme.line}`, borderRadius: 8 }}
+          labelStyle={{ color: theme.inkMuted }}
         />
-        <Area type="monotone" dataKey="likes" stroke="#3b82c4" fill="url(#colorLikes)" strokeWidth={2} />
-        <Area type="monotone" dataKey="reach" stroke="#d4a83d" fill="url(#colorReach)" strokeWidth={2} />
+        <Area type="monotone" dataKey="likes" stroke={theme.primary} fill="url(#colorLikes)" strokeWidth={2} />
+        <Area type="monotone" dataKey="reach" stroke={theme.accent} fill="url(#colorReach)" strokeWidth={2} />
       </AreaChart>
     </ResponsiveContainer>
   );

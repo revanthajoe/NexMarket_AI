@@ -87,15 +87,18 @@ REGISTRY: Dict[str, ModelSpec] = {
         description  = "Qwen2.5-3B-Instruct — cached Torch inference, ad copy generation",
     ),
 
-    # ── Sentiment Analysis (DistilBERT) ───────────────────────── priority 4 ──
+    # ── Sentiment Analysis ─────────────────────────────────────── priority 4 ──
+    # The registry key stays "distilbert" (it is the routing key stored with past results); the
+    # model is XLM-RoBERTa fine-tuned on ~198M multilingual tweets with a real neutral class.
+    # DistilBERT SST-2 was English-only, binary and trained on movie reviews.
     "distilbert": ModelSpec(
-        model_id     = "distilbert-base-uncased-finetuned-sst-2-english",
+        model_id     = "cardiffnlp/twitter-xlm-roberta-base-sentiment",
         priority     = 4,
         model_type   = "classifier",
         use_4bit     = False,       # lightweight, no quantization needed
         trust_remote = False,
         flash_attn   = False,
-        description  = "DistilBERT SST-2 — sentiment classification",
+        description  = "XLM-RoBERTa multilingual 3-class sentiment (positive/neutral/negative)",
     ),
 
     # ── Lead Prediction (XGBoost) ─────────────────────────────── priority 5 ──

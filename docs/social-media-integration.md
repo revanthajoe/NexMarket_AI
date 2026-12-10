@@ -23,9 +23,13 @@ class SocialPlatformAdapter(ABC):
 
 - `SOCIAL_MODE=mock` → always `MockAdapter`, regardless of credentials.
 - `SOCIAL_MODE=live` but a platform's required env vars aren't all set →
-  falls back to `MockAdapter` for that platform only (logged as
-  `social_credentials_missing_fallback_mock`), so a campaign can still post
-  to platforms that *are* configured.
+  that platform is refused with a clear error (`LIVE mode enabled but
+  credentials missing ... Silent fallback to mock is prohibited`); nothing is
+  sent and nothing is reported as posted. Platforms that *are* configured
+  still publish.
+- `SOCIAL_MODE=live` additionally needs `LIVE_PUBLISHING_ENABLED=true`
+  (server-side gate, default off). The unattended n8n pipeline also needs
+  `AUTO_PUBLISH_LIVE=true`.
 - Otherwise the real adapter, constructed with that platform's credentials.
 
 ## Per-platform credentials
@@ -53,9 +57,69 @@ give them, so `http://localhost:8000/...` never works for them. `PUBLIC_MEDIA_BA
 the public internet — a real domain in front of the backend, or a tunnel
 (ngrok, etc.) during testing.
 
+The stored poster URL is `<STATIC_BASE_URL>/posters/<file>` (normally
+`http://localhost:8000/...`). In live mode, for Instagram, Facebook and
+WhatsApp, the publish path re-addresses the same file under
+`PUBLIC_MEDIA_BASE_URL` (`<PUBLIC_MEDIA_BASE_URL>/posters/<file>`). If the
+result is still a localhost / private address, or not `https`, the post is
+refused **before** any platform call (a definite failure, retryable once the
+URL is fixed); see `public_image_url()` in `app/services/posting/meta.py`.
+
 Telegram is the one exception: `TelegramAdapter` uploads the image as
 multipart form bytes directly, so it never needs a fetchable URL and works
 even on `localhost`.
+
+## Connecting Instagram and Facebook (Meta)
+
+One Page access token serves both platforms (`META_ACCESS_TOKEN`). Use a
+**test Facebook Page** and a **test Instagram account switched to Professional
+(Business or Creator)** and linked to that Page first; the API cannot publish to
+a personal or private Instagram account.
+
+1. Create the Page and the Professional Instagram account; link them
+   (Page settings -> Linked accounts).
+2. Create a Meta developer app (Business type); add Facebook Login for
+   Business and the Instagram product. Keep it in **Development mode**: people
+   with a role on the app can use the permissions below without App Review.
+   Posting for other people's accounts later needs App Review and business
+   verification.
+3. Permissions for testing: `pages_show_list`, `pages_read_engagement`,
+   `pages_manage_posts`, `instagram_basic`, `instagram_content_publish`, plus
+   `instagram_manage_insights` and `read_insights` for metrics.
+4. Generate a user token with those permissions, exchange it for a
+   **long-lived user token**, then fetch the **Page access token** from it (a
+   Page token derived from a long-lived user token does not expire on its own).
+5. Collect the IDs: `META_PAGE_ID` (the Page), `META_IG_USER_ID` (the Instagram
+   Business account linked to it), plus `META_APP_ID` and `META_APP_SECRET`
+   (used only for the token check below).
+6. Put the five values in `backend/.env` yourself. They are never shown in the
+   app or in logs. To publish for real also set `SOCIAL_MODE=live` and
+   `LIVE_PUBLISHING_ENABLED=true`, and a public `PUBLIC_MEDIA_BASE_URL`.
+
+Settings: `META_GRAPH_VERSION` (default `v26.0`; the Graph API retires old
+versions, change it here), `INSTAGRAM_AI_LABEL` (default `true`: Instagram posts
+carry Meta's "AI info" label via the `is_ai_generated` container option; set
+`false` if Meta rejects the parameter).
+
+Pre-flight checks (live mode, before anything is sent): Instagram needs an
+image, a caption of at most 2,200 characters, at most 30 hashtags, an image at
+least 320px wide and an aspect ratio between 4:5 and 1.91:1 (measured on the
+poster file). These limits are constants in `app/services/posting/meta.py`;
+the accepted ratio range comes from third-party guides and is confirmed
+against the real API in the live test. Poster formats that fall outside it (for
+example a 9:16 story) are refused with a clear message.
+
+**Connected accounts** (Settings page, read-only): for live, configured
+Instagram and Facebook it shows which account the token reaches, whether the
+token is valid, when it expires and which permissions it has (Graph
+`debug_token`), and Instagram's remaining publishing quota
+(`content_publishing_limit`). No token is ever returned or logged. Meta's own
+pages disagree on Instagram's daily cap (25, 50 and 100 all appear), so the
+real remaining quota is read from the API; NexMarket's own cap
+(`LIVE_POST_DAILY_CAP`) still applies.
+
+Tokens can be invalidated (password change, permission removal). Renew by
+repeating steps 4 and 6; the Connected accounts panel shows validity and expiry.
 
 ## Independence guarantee
 
@@ -91,7 +155,20 @@ live and mock — there is no separate "demo mode" concept to maintain.
 
 ## Honesty notes
 
-No platform has been live-verified in this repository — mock mode is the
-only path that has actually been exercised end-to-end. Verifying a live
+Instagram and Facebook live publishing has NOT yet been verified against the
+real Meta API in this repository (the code paths, pre-flight checks and status
+calls are covered by tests with mocked HTTP). Open questions settled only by the
+first live test: whether Instagram accepts PNG posters or needs a JPEG copy,
+the exact accepted aspect-ratio range, and how Graph `v26.0` responds to these
+calls. Telegram is the only platform exercised live so far. Verifying a live
 platform requires real credentials and a publicly reachable
 `PUBLIC_MEDIA_BASE_URL`, neither of which this repository can supply for you.
+## Campaign link tracking
+
+Set a campaign's **Campaign link** to the HTTPS landing page and set the backend's
+`TRACKING_BASE_URL` to the public HTTPS origin that forwards `/r/` to FastAPI.
+If you configure `POST_LINK_ALLOWLIST`, include the tracking host and destination host.
+Each live post retains its selected destination. The redirect has no user-supplied destination parameter,
+and it counts requests by post and UTC day. Known prefetch requests are excluded. Platform clicks and
+tracked clicks appear separately in Analytics and campaign reports. A tracked click by itself cannot
+provide CTR, reach, or an impression.

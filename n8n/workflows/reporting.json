@@ -5,7 +5,7 @@
   "nodes": [
     {
       "id": "d1",
-      "name": "Daily 08:00 UTC",
+      "name": "Daily 08:00",
       "type": "n8n-nodes-base.scheduleTrigger",
       "typeVersion": 1.2,
       "position": [
@@ -142,7 +142,7 @@
       ],
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "const items = $input.all();\nconst num = (v) => (v === undefined || v === null ? 0 : v);\nconst lines = items.map((item) => {\n  const r = item.json || {};\n  const name = (r.campaign && r.campaign.name) || 'campaign';\n  const t = r.analytics_totals || {};\n  const p = r.publishing || {};\n  const s = (r.sentiment && r.sentiment.total_analyzed) || 0;\n  const l = (r.leads && r.leads.total_scored) || 0;\n  return '- ' + name + ': posts ' + num(p.posted) + '/' + num(p.total_posts) +\n    (num(p.failed) ? ' (' + p.failed + ' failed)' : '') +\n    ', impressions ' + num(t.impressions) + ', clicks ' + num(t.clicks) +\n    ', likes ' + num(t.likes) + ', comments ' + num(t.comments) +\n    ', sentiment analysed ' + s + ', leads scored ' + l;\n});\nconst digest = 'NexMarket daily report (' + new Date().toISOString().slice(0, 10) + ')\\n' +\n  (lines.length ? lines.join('\\n') : 'No posted campaigns.');\nreturn [{ json: { digest, campaigns: items.length } }];"
+        "jsCode": "const items = $input.all();\nconst num = (v) => (v === undefined || v === null ? 0 : v);\nconst lines = items.map((item) => {\n  const r = item.json || {};\n  const name = (r.campaign && r.campaign.name) || 'campaign';\n  const t = r.analytics_totals || {};\n  const p = r.publishing || {};\n  const s = (r.sentiment && r.sentiment.total_analyzed) || 0;\n  const l = (r.leads && r.leads.total_scored) || 0;\n  return '- ' + name + ': posts ' + num(p.posted) + '/' + num(p.total_posts) +\n    (num(p.failed) ? ' (' + p.failed + ' failed)' : '') +\n    ', impressions ' + num(t.impressions) + ', clicks ' + num(t.clicks) +\n    ', likes ' + num(t.likes) + ', comments ' + num(t.comments) +\n    ', sentiment analysed ' + s + ', leads scored ' + l;\n});\nconst digest = 'NexMarket daily report (' + new Date().toLocaleString('en-IN', { timeZone: '__TIMEZONE__', dateStyle: 'medium', timeStyle: 'short' }) + ')\\n' +\n  (lines.length ? lines.join('\\n') : 'No posted campaigns.');\nreturn [{ json: { digest, campaigns: items.length } }];"
       }
     },
     {
@@ -227,7 +227,7 @@
     }
   ],
   "connections": {
-    "Daily 08:00 UTC": {
+    "Daily 08:00": {
       "main": [
         [
           {
@@ -321,7 +321,7 @@
   },
   "settings": {
     "executionOrder": "v1",
-    "timezone": "UTC",
+    "timezone": "__TIMEZONE__",
     "errorWorkflow": "nexmarket-error-handler"
   },
   "pinData": {},

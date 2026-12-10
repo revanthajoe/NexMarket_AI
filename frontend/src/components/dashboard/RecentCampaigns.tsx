@@ -15,11 +15,12 @@ const STATUS_BADGE: Record<string, string> = {
 export function RecentCampaigns() {
   const [campaigns, setCampaigns] = useState<Campaign[]>([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     api.campaigns.list()
       .then(res => setCampaigns(res.slice(0, 5)))
-      .catch(() => {})
+      .catch((err: unknown) => setError(err instanceof Error ? err.message : "Failed to load campaigns"))
       .finally(() => setLoading(false));
   }, []);
 
@@ -33,6 +34,12 @@ export function RecentCampaigns() {
     );
   }
 
+  if (error) {
+    return (
+      <p role="alert" className="text-sm text-rose-700">Could not load campaigns: {error}</p>
+    );
+  }
+
   if (campaigns.length === 0) {
     return (
       <p className="text-sm text-slate-500 italic">No campaigns found.</p>
@@ -43,7 +50,7 @@ export function RecentCampaigns() {
     <div className="space-y-2">
       {campaigns.map(c => (
         <Link key={c.id} href={`/campaign/${c.id}`} className="block group">
-          <div className="bg-white border border-slate-200 rounded-xl p-3 flex items-center justify-between hover:border-blue-300 hover:shadow-sm transition-all">
+          <div className="bg-panel border border-slate-200 rounded-xl p-3 flex items-center justify-between hover:border-blue-300 hover:shadow-sm transition-all">
             <div>
               <p className="text-sm font-semibold text-slate-800 group-hover:text-blue-700">{c.name}</p>
               <p className="text-xs text-slate-500 mt-0.5">{c.product_name} · {c.preferred_platform}</p>

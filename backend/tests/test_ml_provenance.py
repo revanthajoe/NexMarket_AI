@@ -118,8 +118,8 @@ async def test_model_sentiment_result_still_reports_predicted(monkeypatch):
 
     assert result["source_type"] == "PREDICTED"
     assert result["is_fallback"] is False
-    assert result["model_name"] == "DistilBERT SST-2"
-    assert result["model_version"] == "distilbert"
+    assert result["model_name"] == "XLM-RoBERTa Sentiment (multilingual)"
+    assert result["model_version"] == "xlm-roberta-sentiment"
     assert result["source_system"] == "telegram"
 
 
@@ -164,3 +164,17 @@ def test_qwen_vl_without_utils_returns_fallback_without_running_the_model(monkey
     assert normalized["source_type"] == "FALLBACK"
     assert normalized["is_fallback"] is True
     assert normalized["model_name"] is None
+
+
+def test_three_class_output_uses_the_real_neutral_score():
+    from ai.sentiment.distilbert_service import _normalize
+
+    out = _normalize("The lamp arrived on Tuesday.", [
+        {"label": "negative", "score": 0.05}, {"label": "neutral", "score": 0.85}, {"label": "positive", "score": 0.10},
+    ])
+    assert out["label"] == "neutral"
+    assert out["neutral_score"] == 0.85
+    assert out["model_used"] == "xlm-roberta-sentiment"
+    # LABEL_n style checkpoints map to the same classes.
+    out = _normalize("x", [{"label": "LABEL_0", "score": 0.7}, {"label": "LABEL_1", "score": 0.2}, {"label": "LABEL_2", "score": 0.1}])
+    assert out["label"] == "negative"

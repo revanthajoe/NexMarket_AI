@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { Moon, Settings as SettingsIcon, Sun } from "lucide-react";
 import { useTheme } from "next-themes";
+import ConnectedAccounts from "@/components/settings/ConnectedAccounts";
 
 export default function SettingsPage() {
   const { resolvedTheme, setTheme } = useTheme();
@@ -22,7 +23,7 @@ export default function SettingsPage() {
         <p className="text-slate-500 mt-1.5 text-sm">Manage your workspace preferences.</p>
       </div>
 
-      <section className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
+      <section className="bg-panel border border-slate-200 rounded-2xl p-6 space-y-4">
         <div>
           <h2 className="text-sm font-semibold text-slate-800">Appearance</h2>
           <p className="text-xs text-slate-500 mt-1">Choose how NexMarket looks on this device.</p>
@@ -54,6 +55,8 @@ export default function SettingsPage() {
           </button>
         </div>
       </section>
+
+      <ConnectedAccounts />
     </div>
   );
 }

@@ -18,7 +18,9 @@ from abc import ABC, abstractmethod
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
+from app.core.config import settings
 from app.core.logging import get_logger
+from app.services.posting.meta import graph_base
 
 logger = get_logger(__name__)
 
@@ -146,24 +148,24 @@ class PostMetrics:
 
     def __init__(
         self,
-        impressions: int = 0,
-        clicks: int = 0,
-        likes: int = 0,
-        shares: int = 0,
-        comments: int = 0,
-        reach: int = 0,
-        spend: float = 0.0,
+        impressions: Optional[int] = None,
+        clicks: Optional[int] = None,
+        likes: Optional[int] = None,
+        shares: Optional[int] = None,
+        comments: Optional[int] = None,
+        reach: Optional[int] = None,
+        spend: Optional[float] = None,
         is_mock: bool = False,
         error: Optional[str] = None,
         unavailable: bool = False,
     ):
-        self.impressions = int(impressions)
-        self.clicks = int(clicks)
-        self.likes = int(likes)
-        self.shares = int(shares)
-        self.comments = int(comments)
-        self.reach = int(reach)
-        self.spend = float(spend)
+        self.impressions = None if impressions is None else int(impressions)
+        self.clicks = None if clicks is None else int(clicks)
+        self.likes = None if likes is None else int(likes)
+        self.shares = None if shares is None else int(shares)
+        self.comments = None if comments is None else int(comments)
+        self.reach = None if reach is None else int(reach)
+        self.spend = None if spend is None else float(spend)
         self.is_mock = is_mock
         self.error = error
         self.unavailable = unavailable
@@ -173,8 +175,8 @@ class PostMetrics:
         return self.error is None
 
     @property
-    def ctr(self) -> float:
-        return round(self.clicks / self.impressions, 6) if self.impressions else 0.0
+    def ctr(self) -> Optional[float]:
+        return round(self.clicks / self.impressions, 6) if self.impressions and self.clicks is not None else None
 
     def as_dict(self) -> dict:
         return {
@@ -352,7 +354,7 @@ class InstagramAdapter(SocialPlatformAdapter):
     def __init__(self, access_token: str, ig_user_id: str):
         self.access_token = access_token
         self.ig_user_id = ig_user_id
-        self._base = "https://graph.facebook.com/v19.0"
+        self._base = graph_base()
 
     async def post(self, payload: PostPayload) -> PostResult:
         import httpx
@@ -367,13 +369,17 @@ class InstagramAdapter(SocialPlatformAdapter):
             # pile up new containers and publish exactly the container we checked.
             container_id = state.get("container_id")
             if not container_id:
+                container_params = {
+                    "image_url": payload.image_url,
+                    "caption": payload.text,
+                    "access_token": self.access_token,
+                }
+                if settings.INSTAGRAM_AI_LABEL:
+                    # NexMarket posters are AI-generated: ask Meta to show its "AI info" label.
+                    container_params["is_ai_generated"] = "true"
                 r1 = await client.post(
                     f"{self._base}/{self.ig_user_id}/media",
-                    params={
-                        "image_url": payload.image_url,
-                        "caption": payload.text,
-                        "access_token": self.access_token,
-                    },
+                    params=container_params,
                 )
                 if r1.status_code >= 400:
                     # Nothing can have been published yet: always safe to retry.
@@ -541,10 +547,10 @@ class InstagramAdapter(SocialPlatformAdapter):
 
         body = counts.json()
         return PostMetrics(
-            impressions=values.get("impressions", 0),
-            reach=values.get("reach", 0),
-            likes=body.get("like_count", 0),
-            comments=body.get("comments_count", 0),
+            impressions=values.get("impressions"),
+            reach=values.get("reach"),
+            likes=body.get("like_count"),
+            comments=body.get("comments_count"),
         )
 
     async def health_check(self) -> bool:
@@ -569,7 +575,7 @@ class FacebookAdapter(SocialPlatformAdapter):
     def __init__(self, access_token: str, page_id: str):
         self.access_token = access_token
         self.page_id = page_id
-        self._base = "https://graph.facebook.com/v19.0"
+        self._base = graph_base()
 
     async def post(self, payload: PostPayload) -> PostResult:
         import httpx
@@ -680,12 +686,12 @@ class FacebookAdapter(SocialPlatformAdapter):
 
         body = counts.json()
         return PostMetrics(
-            impressions=values.get("post_impressions", 0),
-            reach=values.get("post_impressions_unique", 0),
-            clicks=values.get("post_clicks", 0),
-            likes=body.get("likes", {}).get("summary", {}).get("total_count", 0),
-            comments=body.get("comments", {}).get("summary", {}).get("total_count", 0),
-            shares=(body.get("shares") or {}).get("count", 0),
+            impressions=values.get("post_impressions"),
+            reach=values.get("post_impressions_unique"),
+            clicks=values.get("post_clicks"),
+            likes=body.get("likes", {}).get("summary", {}).get("total_count"),
+            comments=body.get("comments", {}).get("summary", {}).get("total_count"),
+            shares=(body.get("shares") or {}).get("count"),
         )
 
     async def health_check(self) -> bool:
@@ -955,7 +961,7 @@ class WhatsAppAdapter(SocialPlatformAdapter):
         self.access_token = access_token
         self.phone_number_id = phone_number_id
         self.recipient = recipient
-        self._base = "https://graph.facebook.com/v19.0"
+        self._base = graph_base()
 
     async def post(self, payload: PostPayload) -> PostResult:
         import httpx

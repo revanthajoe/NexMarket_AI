@@ -1,5 +1,12 @@
 # NexMarket AI — Project Status
 
+## 9 Dec 2026 release follow-up
+
+Campaign editing, scheduling, creative approval, run history, and measurement changes are described in
+[the current project report](report.md). SQLite and PostgreSQL migrations are tested on disposable
+databases. The production database needs migration `k7e9a1b3c5d7` before the updated API starts.
+Live delivery remains a separate release check on designated accounts.
+
 Status key: PASS / FAIL / BLOCKED / NOT TESTED. Nothing here is committed or pushed.
 
 ## Deployment (Docker Compose, project `nexmarket-verify`)

@@ -3,9 +3,12 @@
 import {
   RadarChart, Radar, PolarGrid, PolarAngleAxis, ResponsiveContainer,
 } from "recharts";
+import { useThemeColors, chartAxisFor } from "@/lib/theme";
 import type { PosterEvaluation } from "@/lib/api";
 
 export function PosterRadarChart({ eval_ }: { eval_: PosterEvaluation }) {
+  const theme = useThemeColors();
+  const chartAxis = chartAxisFor(theme);
   const radarData = [
     { dim: "Readability", score: eval_.readability_score },
     { dim: "Layout",      score: eval_.layout_score },
@@ -18,9 +21,9 @@ export function PosterRadarChart({ eval_ }: { eval_: PosterEvaluation }) {
   return (
     <ResponsiveContainer width="100%" height={220}>
       <RadarChart data={radarData}>
-        <PolarGrid stroke="#e2e8f0" />
-        <PolarAngleAxis dataKey="dim" tick={{ fill: "#64748b", fontSize: 11 }} />
-        <Radar dataKey="score" stroke="#3b82f6" fill="#3b82f6" fillOpacity={0.3} />
+        <PolarGrid stroke={chartAxis.grid} />
+        <PolarAngleAxis dataKey="dim" tick={{ fill: chartAxis.stroke, fontSize: 11 }} />
+        <Radar dataKey="score" stroke={theme.accent} fill={theme.accent} fillOpacity={0.3} />
       </RadarChart>
     </ResponsiveContainer>
   );

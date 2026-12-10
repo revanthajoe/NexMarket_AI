@@ -1,6 +1,22 @@
-import { describe, expect, it } from "vitest";
+import { fireEvent, render, screen } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
 
-import { isActive } from "./Sidebar";
+vi.mock("next/navigation", () => ({ usePathname: () => "/poster" }));
+vi.mock("next-themes", () => ({ useTheme: () => ({ theme: "light", setTheme: vi.fn() }) }));
+
+import { Sidebar, isActive } from "./Sidebar";
+
+describe("Sidebar mobile drawer", () => {
+  it("is closed by default on small screens and toggles from the menu button", () => {
+    render(<Sidebar />);
+    const toggle = screen.getByRole("button", { name: "Open navigation" });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(document.getElementById("app-sidebar")?.className).toContain("max-md:invisible");
+    fireEvent.click(toggle);
+    expect(screen.getByRole("button", { name: "Close navigation" }).getAttribute("aria-expanded")).toBe("true");
+    expect(document.getElementById("app-sidebar")?.className).not.toContain("max-md:invisible");
+  });
+});
 
 describe("isActive", () => {
   it("highlights only the most specific entry", () => {

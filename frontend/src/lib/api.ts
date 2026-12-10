@@ -3,6 +3,8 @@
  * Thin wrapper around fetch/axios for all backend calls.
  */
 
+import { SESSION_EXPIRED_MESSAGE } from "@/lib/resilience";
+
 const configuredApiUrl = process.env.NEXT_PUBLIC_API_URL;
 let activeBase = (configuredApiUrl || "http://127.0.0.1:8000/api/v1")
   .replace(/^http:\/\/localhost(?=:)/, "http://127.0.0.1");
@@ -169,6 +171,16 @@ async function rawReqWithController<T>(
     );
   }
 
+  if (res.status === 401 && activeBase.startsWith("/") && typeof window !== "undefined") {
+    // Through the same-origin proxy a 401 means the owner session expired: send the user to sign in
+    // again instead of showing every view as empty or broken.
+    if (!window.location.pathname.startsWith("/login")) {
+      const next = encodeURIComponent(window.location.pathname + window.location.search);
+      window.location.assign(`/login?next=${next}`);
+    }
+    throw new ApiError(401, SESSION_EXPIRED_MESSAGE);
+  }
+
   if (!res.ok) {
     const contentType = res.headers.get("content-type") || "";
     if (contentType.includes("application/json")) {
@@ -237,9 +249,16 @@ export const LANGUAGES = [
 export const api = {
   campaigns: {
     list: ()                  => req<Campaign[]>("/campaigns/"),
+    page: (offset: number, limit: number) =>
+      req<{ items: Campaign[]; total: number }>(`/campaigns/page?offset=${offset}&limit=${limit}`),
     get:  (id: string)        => req<Campaign>(`/campaigns/${id}`),
     create: (data: CampaignCreate) =>
       req<Campaign>("/campaigns/", { method: "POST", body: JSON.stringify(data) }),
+    edit: (id: string, data: Partial<Omit<CampaignCreate, "budget" | "brand_style">> & {
+      budget?: number | null;
+      brand_style?: string | null;
+    }) =>
+      req<Campaign>(`/campaigns/${id}`, { method: "PATCH", body: JSON.stringify(data) }),
     updateStatus: (id: string, status: string) =>
       req(`/campaigns/${id}/status?status_val=${status}`, { method: "PATCH" }),
     delete: (id: string) =>
@@ -298,9 +317,16 @@ export const api = {
         `/posting/retry/${post_id}${acknowledgeDuplicateRisk ? "?acknowledge_duplicate_risk=true" : ""}`,
         { method: "POST" },
       ),
+    approve: (campaignId: string, platform: string, posterId: string, adCopyId: string) =>
+      req<{ approved: boolean; scheduled_post_ids: string[] }>(`/posting/campaign/${campaignId}/approve`, {
+        method: "POST",
+        body: JSON.stringify({ platform, poster_id: posterId, ad_copy_id: adCopyId }),
+      }),
     healthCheck: () => req<Record<string, boolean>>("/posting/health/platforms"),
     integrationsStatus: () =>
       req<Record<string, IntegrationStatus>>("/posting/integrations/status"),
+    /** Server-side live-publishing gate state (not a UI setting). */
+    liveGate: () => req<LiveGateStatus>("/posting/health/live-gate"),
     syncMetrics: (campaign_id: string) =>
       req<MetricsSyncResult>(`/posting/metrics/sync/${campaign_id}`, { method: "POST" }),
     runScheduled: () =>
@@ -320,6 +346,8 @@ export const api = {
       req<LeadScore>("/leads/predict", { method: "POST", body: JSON.stringify(data) }, MODEL_REQUEST_TIMEOUT_MS),
     getByCampaign: (campaign_id: string) =>
       req(`/leads/campaign/${campaign_id}`),
+    recordOutcome: (lead_id: string, converted: boolean) =>
+      req<LeadScore>(`/leads/${lead_id}/outcome`, { method: "POST", body: JSON.stringify({ converted }) }),
   },
 
   forecast: {
@@ -370,8 +398,8 @@ export const api = {
         body: JSON.stringify({ campaign_id, steps, force_poster: forcePoster }),
       }),
     // Polled on an interval — must bypass the GET cache to see live progress.
-    status: (campaign_id: string) =>
-      rawReq<N8nStatus>(`/n8n/status/${campaign_id}`),
+    status: (campaign_id: string, runId?: string) =>
+      rawReq<N8nStatus>(`/n8n/status/${campaign_id}` + (runId ? `?run_id=${encodeURIComponent(runId)}` : "")),
   },
 
   brandKit: {
@@ -399,6 +427,8 @@ export const api = {
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 export interface Campaign {
+  click_url?: string | null;
+  post_schedule?: string | null;
   id: string;
   name: string;
   product_name: string;
@@ -424,7 +454,8 @@ export interface CampaignCreate {
   preferred_platform: string;
   brand_style?: string;
   budget?: number;
-  post_schedule?: string;
+  post_schedule?: string | null;
+  click_url?: string | null;
 }
 
 export interface Poster {
@@ -438,6 +469,9 @@ export interface Poster {
   version: number;
   generation_reason?: string;
   improvement_instruction?: string;
+  /** Poster language code (from generation metadata) and whether a human should review the copy. */
+  language?: string;
+  needs_human_review?: boolean;
   metadata_?: {
     visual_url?: string;
     [key: string]: any;
@@ -487,6 +521,9 @@ export interface AdCopy {
   cta_variants: string[];
   hashtags: string[];
   tone?: string;
+  /** Set on generate responses only; derived flag: non-English copy needs human review. */
+  language?: string;
+  needs_human_review?: boolean;
   // True when generation failed (twice) and this is hardcoded English
   // placeholder copy, not a real result in the requested language.
   fallback?: boolean;
@@ -559,6 +596,10 @@ export interface LeadScoreRequest {
 }
 
 export interface LeadScore {
+  id?: string;
+  /** False: the shipped lead model was not trained on real outcomes; treat scores as indicative. */
+  validated_on_real_data?: boolean;
+  converted?: boolean | null;
   score: number;
   purchase_probability: number;
   category: string;
@@ -600,6 +641,12 @@ export interface Optimization {
   reward_source?: string;
   analytics_reference?: string;
   created_at: string;
+  /** "exploring" until enough ACTUAL impressions exist, then "learned". */
+  status?: "exploring" | "learned";
+  score_intervals?: Record<string, [number, number]>;
+  win_probabilities?: Record<string, number>;
+  budget_split?: Record<string, number> | null;
+  evidence?: { impressions: number; clicks: number; per_platform?: Record<string, unknown> };
 }
 
 export interface DashboardSummary {
@@ -667,15 +714,16 @@ export interface EngagementPoint {
 
 export interface PlatformBreakdown {
   platform: string;
-  impressions: number;
-  clicks: number;
+  impressions: number | null;
+  clicks: number | null;
+  tracked_clicks?: number;
   likes: number;
   shares: number;
   comments: number;
-  reach: number;
+  reach: number | null;
   spend: number;
-  ctr: number;
-  engagement_rate: number;
+  ctr: number | null;
+  engagement_rate: number | null;
   is_mock: boolean;
   source_type?: string;
   last_synced_at: string | null;
@@ -685,6 +733,7 @@ export interface TrackingStatus {
   campaign_id: string | null;
   event_count: number;
   actual_event_count: number;
+  forecast_days?: number;
   published_posts: number;
   mock_event_count: number;
   has_real_data: boolean;
@@ -692,10 +741,30 @@ export interface TrackingStatus {
   last_event_at: string | null;
 }
 
+/** Public facts about the account a Meta token reaches. Never contains the token itself. */
+export interface IntegrationDetails {
+  graph_version?: string;
+  account?: { id?: string | null; name?: string | null; username?: string | null };
+  token?: { valid: boolean; expires_at: number | null; never_expires: boolean; scopes: string[] };
+  token_note?: string;
+  token_error?: string;
+  publishing_quota?: { used: number | null; total: number | null };
+  quota_error?: string;
+  error?: string;
+}
+
 export interface IntegrationStatus {
   configured: boolean;
   healthy: boolean;
   mode: "live" | "mock";
+  details?: IntegrationDetails;
+}
+
+export interface LiveGateStatus {
+  social_mode: "live" | "mock";
+  live_publishing_enabled: boolean;
+  auto_publish_live: boolean;
+  publishing_blocked: string | null;
 }
 
 export interface MetricsSyncResult {
@@ -707,8 +776,17 @@ export interface MetricsSyncResult {
 }
 
 export interface N8nStatus {
+  run_id?: string | null;
   campaign_id: string;
   status: string;
+  /** Derived from the persisted heartbeat, not from elapsed time. Absent on older backends. */
+  pipeline_state?: "idle" | "running" | "stalled" | "failed" | "completed";
+  current_step?: string | null;
+  last_heartbeat_at?: string | null;
+  seconds_since_heartbeat?: number | null;
+  elapsed_seconds?: number | null;
+  failure_reason?: string | null;
+  stalled_after_seconds?: number;
   posts: { platform: string; status: string; is_mock: boolean }[];
 }
 

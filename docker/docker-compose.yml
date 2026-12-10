@@ -17,6 +17,7 @@ x-backend-environment: &backend-environment
   # NOT reachable from Meta's servers. Leave unset to fall back to
   # STATIC_BASE_URL for local/mock-only use. Telegram is exempt.
   PUBLIC_MEDIA_BASE_URL: ${PUBLIC_MEDIA_BASE_URL:-}
+  TRACKING_BASE_URL: ${TRACKING_BASE_URL:-}
   LOG_LEVEL: ${LOG_LEVEL:-INFO}
 
 # BACKEND_ENV_FILE lets a deployment point at its own file instead of the developer's

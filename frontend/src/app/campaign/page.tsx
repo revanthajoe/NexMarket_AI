@@ -1,7 +1,7 @@
 "use client";
 
 import { parseApiDate } from "@/lib/datetime";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import { api, Campaign } from "@/lib/api";
 import { Loader2, Megaphone, Plus, ChevronRight, Clock } from "lucide-react";
@@ -29,7 +29,7 @@ const PAGE_SIZE = 20;
 
 function CampaignSkeleton() {
   return (
-    <div className="bg-white border border-slate-200 rounded-xl p-5">
+    <div className="bg-panel border border-slate-200 rounded-xl p-5">
       <div className="flex items-center justify-between">
         <div className="flex-1 space-y-2">
           <div className="flex items-center gap-3">
@@ -50,19 +50,28 @@ export default function CampaignsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
   const [page, setPage] = useState(0);
+  const [total, setTotal] = useState(0);
 
   useEffect(() => {
-    api.campaigns.list()
-      .then(setCampaigns)
-      .catch(() => setError(true))
-      .finally(() => setLoading(false));
-  }, []);
+    let active = true;
+    setLoading(true);
+    setError(false);
+    api.campaigns.page(page * PAGE_SIZE, PAGE_SIZE)
+      .then(({ items, total }) => {
+        if (!active) return;
+        setTotal(total);
+        if (!items.length && page > 0) {
+          setPage(Math.max(0, Math.ceil(total / PAGE_SIZE) - 1));
+        } else {
+          setCampaigns(items);
+        }
+      })
+      .catch(() => { if (active) setError(true); })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [page]);
 
-  const pageCount = Math.max(1, Math.ceil(campaigns.length / PAGE_SIZE));
-  const visible = useMemo(
-    () => campaigns.slice(page * PAGE_SIZE, page * PAGE_SIZE + PAGE_SIZE),
-    [campaigns, page],
-  );
+  const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE));
 
   return (
     <div className="space-y-6">
@@ -74,7 +83,7 @@ export default function CampaignsPage() {
         </div>
         <Link
           href="/campaign/new"
-          className="btn-brand px-4 py-2.5 rounded-xl text-sm font-semibold flex items-center gap-2"
+          className="btn-brand px-4 py-2.5 rounded-lg text-sm font-semibold flex items-center gap-2"
         >
           <Plus size={16} />
           New Campaign
@@ -89,10 +98,10 @@ export default function CampaignsPage() {
       ) : error ? (
         <div className="bg-rose-50 border border-rose-200 rounded-xl p-6 text-center">
           <p className="text-rose-700 font-medium text-sm">Failed to load campaigns</p>
-          <p className="text-rose-500 text-xs mt-1">Check that the backend is running</p>
+          <p className="text-red-600 text-xs mt-1">Check that the backend is running</p>
         </div>
       ) : campaigns.length === 0 ? (
-        <div className="bg-white border-2 border-dashed border-slate-200 rounded-2xl p-16 text-center">
+        <div className="bg-panel border-2 border-dashed border-slate-200 rounded-2xl p-16 text-center">
           <div className="w-12 h-12 rounded-xl bg-blue-50 flex items-center justify-center mx-auto mb-4">
             <Megaphone size={24} className="text-blue-500" />
           </div>
@@ -100,7 +109,7 @@ export default function CampaignsPage() {
           <p className="text-slate-500 text-sm mt-1">Create your first AI-powered campaign to get started</p>
           <Link
             href="/campaign/new"
-            className="btn-brand inline-flex mt-5 px-5 py-2.5 rounded-xl text-sm font-semibold items-center gap-2"
+            className="btn-brand inline-flex mt-5 px-5 py-2.5 rounded-lg text-sm font-semibold items-center gap-2"
           >
             <Plus size={16} />
             Launch Campaign
@@ -108,11 +117,11 @@ export default function CampaignsPage() {
         </div>
       ) : (
         <div className="space-y-3">
-          {visible.map((c, i) => (
+          {campaigns.map((c, i) => (
             <Link
               key={c.id}
               href={`/campaign/${c.id}`}
-              className="block bg-white border border-slate-200 rounded-xl p-5
+              className="block bg-panel border border-slate-200 rounded-xl p-5
                          hover:border-blue-300 hover:shadow-card-hover transition-all duration-150 group animate-fade-in-up"
               style={{ animationDelay: `${i * 40}ms` }}
             >
@@ -167,7 +176,7 @@ export default function CampaignsPage() {
                 Previous
               </button>
               <span className="text-sm text-slate-500">
-                Page {page + 1} of {pageCount} · {campaigns.length} campaigns
+                Page {page + 1} of {pageCount} · {total} campaigns
               </span>
               <button
                 onClick={() => setPage((p) => Math.min(pageCount - 1, p + 1))}

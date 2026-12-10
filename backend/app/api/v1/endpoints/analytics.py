@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import Integer, func, select
+from sqlalchemy import Integer, case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import require_app_or_n8n_access
@@ -24,12 +24,21 @@ from app.models.models import (
     SocialPost,
 )
 from app.schemas.schemas import DashboardSummary
+from app.services.analytics_events import CLICK_SOURCE
 
 router = APIRouter(
     prefix="/analytics",
     tags=["Analytics"],
     dependencies=[Depends(require_app_or_n8n_access)],
 )
+
+
+_TRACKED_CLICK = AnalyticsEvent.source_system == CLICK_SOURCE
+_NATIVE_CLICKS = func.coalesce(func.sum(case((_TRACKED_CLICK, 0), else_=AnalyticsEvent.clicks)), 0)
+_TRACKED_CLICKS = func.coalesce(func.sum(case((_TRACKED_CLICK, AnalyticsEvent.clicks), else_=0)), 0)
+_CTR_ELIGIBLE = AnalyticsEvent.clicks.is_not(None) & (AnalyticsEvent.impressions > 0) & AnalyticsEvent.source_system.is_distinct_from(CLICK_SOURCE)
+_CTR_CLICKS = func.coalesce(func.sum(case((_CTR_ELIGIBLE, AnalyticsEvent.clicks), else_=0)), 0)
+_CTR_IMPRESSIONS = func.coalesce(func.sum(case((_CTR_ELIGIBLE, AnalyticsEvent.impressions), else_=0)), 0)
 
 
 def _aggregate_source_type(is_mock: bool, has_simulated: bool, has_unknown: bool) -> str:
@@ -119,7 +128,8 @@ async def get_engagement_timeseries(
         select(
             day,
             func.coalesce(func.sum(AnalyticsEvent.impressions), 0),
-            func.coalesce(func.sum(AnalyticsEvent.clicks), 0),
+            _NATIVE_CLICKS,
+            _TRACKED_CLICKS,
             func.coalesce(func.sum(AnalyticsEvent.likes), 0),
             func.coalesce(func.sum(AnalyticsEvent.reach), 0),
             func.max(func.cast(AnalyticsEvent.is_mock, Integer)),
@@ -140,12 +150,13 @@ async def get_engagement_timeseries(
             "date": event_date.isoformat() if hasattr(event_date, "isoformat") else str(event_date),
             "impressions": int(impressions),
             "clicks": int(clicks),
+            "tracked_clicks": int(tracked_clicks),
             "likes": int(likes),
             "reach": int(reach),
             "is_mock": bool(is_mock),
             "source_type": _aggregate_source_type(bool(is_mock), bool(has_simulated), bool(has_unknown)),
         }
-        for event_date, impressions, clicks, likes, reach, is_mock, has_simulated, has_unknown in result.all()
+        for event_date, impressions, clicks, tracked_clicks, likes, reach, is_mock, has_simulated, has_unknown in result.all()
     ]
 
 
@@ -166,12 +177,15 @@ async def get_platform_breakdown(
     stmt = (
         select(
             AnalyticsEvent.platform,
-            func.coalesce(func.sum(AnalyticsEvent.impressions), 0),
-            func.coalesce(func.sum(AnalyticsEvent.clicks), 0),
+            func.sum(AnalyticsEvent.impressions),
+            func.sum(case((_TRACKED_CLICK, None), else_=AnalyticsEvent.clicks)),
+            _TRACKED_CLICKS,
+            _CTR_CLICKS,
+            _CTR_IMPRESSIONS,
             func.coalesce(func.sum(AnalyticsEvent.likes), 0),
             func.coalesce(func.sum(AnalyticsEvent.shares), 0),
             func.coalesce(func.sum(AnalyticsEvent.comments), 0),
-            func.coalesce(func.sum(AnalyticsEvent.reach), 0),
+            func.sum(AnalyticsEvent.reach),
             func.coalesce(func.sum(AnalyticsEvent.spend), 0.0),
             func.max(func.cast(AnalyticsEvent.is_mock, Integer)),
             func.max(AnalyticsEvent.synced_at),
@@ -188,31 +202,30 @@ async def get_platform_breakdown(
 
     breakdown = []
     for (
-        platform, impressions, clicks, likes, shares,
+        platform, impressions, clicks, tracked_clicks, ctr_clicks, ctr_impressions, likes, shares,
         comments, reach, spend, is_mock, synced_at, has_simulated, has_unknown,
     ) in rows:
-        impressions = int(impressions)
-        clicks = int(clicks)
         breakdown.append({
             "platform": platform,
             "impressions": impressions,
             "clicks": clicks,
+            "tracked_clicks": int(tracked_clicks),
             "likes": int(likes),
             "shares": int(shares),
             "comments": int(comments),
-            "reach": int(reach),
+            "reach": reach,
             "spend": round(float(spend), 2),
-            "ctr": round(clicks / impressions, 6) if impressions else 0.0,
+            "ctr": round(ctr_clicks / ctr_impressions, 6) if ctr_impressions else None,
             "engagement_rate": (
                 round((int(likes) + int(shares) + int(comments)) / impressions, 6)
-                if impressions else 0.0
+                if impressions else None
             ),
             "is_mock": bool(is_mock),
             "source_type": _aggregate_source_type(bool(is_mock), bool(has_simulated), bool(has_unknown)),
             "last_synced_at": synced_at.isoformat() if hasattr(synced_at, "isoformat") else synced_at,
         })
 
-    breakdown.sort(key=lambda p: p["impressions"], reverse=True)
+    breakdown.sort(key=lambda p: p["impressions"] or 0, reverse=True)
     return breakdown
 
 
@@ -231,13 +244,24 @@ async def get_tracking_status(
         func.max(AnalyticsEvent.event_date),
         func.sum(func.cast(AnalyticsEvent.is_mock, Integer)),
         func.sum(func.cast(AnalyticsEvent.source_type == "ACTUAL", Integer)),
+        func.count(func.distinct(case(
+            (
+                (AnalyticsEvent.source_type == "ACTUAL")
+                & AnalyticsEvent.likes.is_not(None)
+                & AnalyticsEvent.shares.is_not(None)
+                & AnalyticsEvent.comments.is_not(None)
+                & AnalyticsEvent.reach.is_not(None)
+                & AnalyticsEvent.ctr.is_not(None),
+                func.date(AnalyticsEvent.event_date),
+            ),
+        ))),
     )
     posts_stmt = select(func.count(SocialPost.id)).where(SocialPost.status == "posted")
     if campaign_id:
         stmt = stmt.where(AnalyticsEvent.campaign_id == campaign_id)
         posts_stmt = posts_stmt.where(SocialPost.campaign_id == campaign_id)
 
-    total, last_synced, last_event, mock_count, actual_count = (await db.execute(stmt)).one()
+    total, last_synced, last_event, mock_count, actual_count, forecast_days = (await db.execute(stmt)).one()
     published_posts = (await db.execute(posts_stmt)).scalar() or 0
 
     total = int(total or 0)
@@ -250,6 +274,7 @@ async def get_tracking_status(
         "published_posts": published_posts,
         "mock_event_count": mock_count,
         "actual_event_count": actual_count,
+        "forecast_days": forecast_days,
         "has_real_data": actual_count > 0,
         "last_synced_at": last_synced.isoformat() if hasattr(last_synced, "isoformat") else last_synced,
         "last_event_at": last_event.isoformat() if hasattr(last_event, "isoformat") else last_event,
@@ -357,19 +382,21 @@ async def get_campaign_report(campaign_id: str, db: AsyncSession = Depends(get_d
         await db.execute(
             select(
                 func.coalesce(func.sum(AnalyticsEvent.impressions), 0),
-                func.coalesce(func.sum(AnalyticsEvent.clicks), 0),
+                _NATIVE_CLICKS,
+                _TRACKED_CLICKS,
                 func.coalesce(func.sum(AnalyticsEvent.likes), 0),
                 func.coalesce(func.sum(AnalyticsEvent.shares), 0),
                 func.coalesce(func.sum(AnalyticsEvent.comments), 0),
                 func.coalesce(func.sum(AnalyticsEvent.reach), 0),
-                func.coalesce(func.avg(AnalyticsEvent.ctr), 0.0),
+                _CTR_CLICKS,
+                _CTR_IMPRESSIONS,
                 func.coalesce(func.sum(AnalyticsEvent.spend), 0.0),
             ).where(AnalyticsEvent.campaign_id == campaign_id)
         )
     ).one()
     (
-        total_impressions, total_clicks, total_likes, total_shares,
-        total_comments, total_reach, avg_ctr, total_spend,
+        total_impressions, total_clicks, tracked_clicks, total_likes, total_shares,
+        total_comments, total_reach, ctr_clicks, ctr_impressions, total_spend,
     ) = totals_row
 
     sentiment_result = await db.execute(
@@ -432,11 +459,12 @@ async def get_campaign_report(campaign_id: str, db: AsyncSession = Depends(get_d
         "analytics_totals": {
             "impressions": int(total_impressions),
             "clicks": int(total_clicks),
+            "tracked_clicks": int(tracked_clicks),
             "likes": int(total_likes),
             "shares": int(total_shares),
             "comments": int(total_comments),
             "reach": int(total_reach),
-            "avg_ctr": round(float(avg_ctr), 4),
+            "avg_ctr": round(ctr_clicks / ctr_impressions, 4) if ctr_impressions else None,
             "spend": round(float(total_spend), 2),
         },
         "sentiment": {

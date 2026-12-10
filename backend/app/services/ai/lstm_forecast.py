@@ -6,8 +6,8 @@ Handles history normalization from DB analytics records.
 """
 from __future__ import annotations
 
-import logging
 import math
+from datetime import datetime
 from typing import List
 
 import numpy as np
@@ -32,7 +32,7 @@ class LSTMForecastService:
         logger.info("lstm_forecast campaign=%s horizon=%d rows=%d",
                     campaign_id, horizon_days, len(analytics_rows))
 
-        eligible_rows = [row for row in analytics_rows if row.get("source_type") == "ACTUAL"]
+        eligible_rows = _daily_actual_history(analytics_rows)
         if len(eligible_rows) < 14:
             logger.warning(
                 "lstm_forecast_insufficient_data campaign=%s actual_rows=%d horizon=%d",
@@ -41,7 +41,7 @@ class LSTMForecastService:
                 horizon_days,
             )
             raise ValueError(
-                "INSUFFICIENT_DATA: Insufficient ACTUAL history — 14 observations required."
+                "INSUFFICIENT_DATA: Insufficient ACTUAL history — 14 distinct days required."
             )
         _validate_history(eligible_rows)
         history = _rows_to_array(eligible_rows)
@@ -73,6 +73,34 @@ def _rows_to_array(rows: list) -> np.ndarray:
         dtype=np.float32,
     )
     return arr
+
+
+def _daily_actual_history(rows: list[dict]) -> list[dict]:
+    days: dict = {}
+    for row in rows:
+        if row.get("source_type") != "ACTUAL":
+            continue
+        metrics = ("likes", "shares", "comments", "ctr", "reach")
+        if any(metric not in row for metric in metrics):
+            raise ValueError("INVALID_HISTORY: missing forecast metric")
+        if any(row[metric] is None for metric in metrics):
+            continue
+        stamp = row.get("event_date")
+        if stamp is None:
+            raise ValueError("INVALID_HISTORY: forecast observations require a date")
+        day = stamp.replace(hour=0, minute=0, second=0, microsecond=0) if isinstance(stamp, datetime) else stamp
+        days.setdefault(day, []).append(row)
+
+    result = []
+    for day, events in sorted(days.items()):
+        totals = {field: sum(event[field] for event in events) for field in ("likes", "shares", "comments", "reach")}
+        weighted = [event for event in events if event.get("impressions") and event.get("clicks") is not None]
+        if weighted:
+            ctr = sum(event["clicks"] for event in weighted) / sum(event["impressions"] for event in weighted)
+        else:
+            ctr = sum(event["ctr"] for event in events) / len(events)
+        result.append({**totals, "event_date": day, "ctr": ctr})
+    return result
 
 
 def _validate_history(rows: list[dict]) -> None:

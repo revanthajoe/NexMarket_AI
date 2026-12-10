@@ -8,6 +8,7 @@ import { getPosterImageUrl, isMockPoster } from "@/lib/poster";
 export function GeneratedPostersCarousel() {
   const [posters, setPosters] = useState<Poster[]>([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     async function loadPosters() {
@@ -20,6 +21,7 @@ export function GeneratedPostersCarousel() {
         setPosters(allPosters.filter((poster) => !isMockPoster(poster.provider)).slice(0, 10)); // Take top 10
       } catch (err) {
         console.error("Failed to load posters", err);
+        setError(err instanceof Error ? err.message : "Failed to load posters");
       } finally {
         setLoading(false);
       }
@@ -37,12 +39,18 @@ export function GeneratedPostersCarousel() {
     );
   }
 
+  if (error) {
+    return (
+      <p role="alert" className="text-sm text-rose-700">Could not load posters: {error}</p>
+    );
+  }
+
   if (posters.length === 0) {
     return (
       <div className="flex gap-4 h-[240px] overflow-hidden">
         {[1, 2, 3].map((i) => (
           <div key={i} className="flex-1 bg-slate-100 rounded-xl overflow-hidden relative group border border-slate-200">
-            <div className="absolute inset-0 bg-gradient-to-t from-black/60 to-transparent opacity-0 group-hover:opacity-100 transition-opacity flex flex-col justify-end p-3 z-10">
+            <div className="absolute inset-0 bg-ink/50 opacity-0 group-hover:opacity-100 transition-opacity flex flex-col justify-end p-3 z-10">
               <span className="text-white text-xs font-medium truncate">No Posters</span>
             </div>
             <div className="w-full h-full flex flex-col items-center justify-center text-slate-400 gap-2 bg-slate-50 group-hover:scale-105 transition-transform duration-500">
@@ -61,7 +69,7 @@ export function GeneratedPostersCarousel() {
         const resolvedSrc = getPosterImageUrl(p.image_url);
         return (
           <div key={p.id} className="min-w-[160px] max-w-[160px] flex-1 bg-slate-100 rounded-xl overflow-hidden relative group border border-slate-200 snap-center flex-shrink-0">
-            <div className="absolute inset-0 bg-gradient-to-t from-black/60 to-transparent opacity-0 group-hover:opacity-100 transition-opacity flex flex-col justify-end p-3 z-10">
+            <div className="absolute inset-0 bg-ink/50 opacity-0 group-hover:opacity-100 transition-opacity flex flex-col justify-end p-3 z-10">
               <span className="text-white text-xs font-medium truncate">{p.prompt_used || "AI Poster"}</span>
             </div>
             {/* eslint-disable-next-line @next/next/no-img-element */}

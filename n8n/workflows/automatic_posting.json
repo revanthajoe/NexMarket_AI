@@ -199,7 +199,7 @@
   },
   "settings": {
     "executionOrder": "v1",
-    "timezone": "UTC",
+    "timezone": "__TIMEZONE__",
     "errorWorkflow": "nexmarket-error-handler",
     "saveDataSuccessExecution": "none"
   },

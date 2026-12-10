@@ -139,7 +139,7 @@ def test_complete_migration_chain_on_disposable_sqlite(tmp_path):
         inspector = inspect(connection)
         assert connection.execute(
             text("SELECT version_num FROM alembic_version")
-        ).scalar_one() == "h4b6d8f0a2c3"
+        ).scalar_one() == "k7e9a1b3c5d7"
         assert len(inspector.get_table_names()) >= 20
         assert [
             constraint["name"]
@@ -234,7 +234,7 @@ def test_complete_migration_chain_on_disposable_sqlite(tmp_path):
     with engine.connect() as connection:
         assert connection.execute(
             text("SELECT version_num FROM alembic_version")
-        ).scalar_one() == "h4b6d8f0a2c3"
+        ).scalar_one() == "k7e9a1b3c5d7"
 
 
 @pytest.mark.skipif(

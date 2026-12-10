@@ -4,6 +4,8 @@ const nextConfig = {
   // away before proxying, and FastAPI would then redirect to its own origin,
   // bypassing the key-injecting proxy.
   skipTrailingSlashRedirect: true,
+  // Keep the login redirect on the incoming origin, including 127.0.0.1.
+  skipMiddlewareUrlNormalize: true,
 
   // ── Tree-shake large icon/chart libraries at build time ──────────────────
   experimental: {

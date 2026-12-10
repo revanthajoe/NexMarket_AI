@@ -35,10 +35,10 @@ export default function RootLayout({
 }) {
   return (
     <html lang="en" className={`${inter.variable} ${jetbrainsMono.variable}`} suppressHydrationWarning>
-      <body className="bg-surface text-slate-800 flex h-screen overflow-hidden antialiased font-sans dark:bg-slate-900 dark:text-slate-100">
+      <body className="bg-surface text-slate-800 flex h-screen overflow-hidden antialiased font-sans">
         <ThemeProvider attribute="class" defaultTheme="light" enableSystem={false}>
           <Sidebar />
-          <main className="flex-1 overflow-y-auto bg-surface dark:bg-slate-900">
+          <main className="flex-1 overflow-y-auto bg-surface max-md:pt-12">
             <div className="max-w-7xl mx-auto px-6 py-8 animate-fade-in">
               {children}
             </div>

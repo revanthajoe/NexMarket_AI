@@ -11,7 +11,9 @@ map of what exists and why, not a substitute for it.
 |---|---|---|
 | POST | `/campaigns/` | Create a campaign |
 | GET | `/campaigns/` | List campaigns (summary) |
+| GET | `/campaigns/page?offset=0&limit=20` | Paginated campaign summaries with a total count |
 | GET | `/campaigns/{id}` | Get one campaign |
+| PATCH | `/campaigns/{id}` | Edit campaign details, HTTPS landing page, and schedule |
 | PATCH | `/campaigns/{id}/status` | Update status |
 | DELETE | `/campaigns/{id}` | Delete a campaign |
 
@@ -37,6 +39,7 @@ map of what exists and why, not a substitute for it.
 |---|---|---|
 | POST | `/posting/publish` | Publish to one platform |
 | POST | `/posting/campaign/{campaign_id}/publish` | Publish to several platforms at once, independently — see [social-media-integration.md](social-media-integration.md) |
+| POST | `/posting/campaign/{campaign_id}/approve` | Approve one poster and ad-copy pair for live automation on the specified platform |
 | GET | `/posting/campaign/{campaign_id}` | List a campaign's posts |
 | GET | `/posting/{post_id}` | Get one post's status |
 | POST | `/posting/retry/{post_id}` | Retry a failed/pending post |
@@ -49,7 +52,7 @@ map of what exists and why, not a substitute for it.
 
 | Method | Path | Notes |
 |---|---|---|
-| POST | `/sentiment/analyze` | Batch sentiment analysis (DistilBERT, or `LLM_PROVIDER`) |
+| POST | `/sentiment/analyze` | Batch multilingual sentiment analysis with XLM-RoBERTa |
 
 ## Leads — `leads.py`
 

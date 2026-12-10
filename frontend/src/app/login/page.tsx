@@ -40,48 +40,48 @@ export default function LoginPage() {
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900 p-6">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-canvas p-6">
       <form
         onSubmit={onSubmit}
-        className="w-full max-w-sm rounded-2xl border border-slate-800 bg-slate-800/60 p-8 shadow-xl"
+        className="w-full max-w-sm rounded-xl border border-line bg-panel p-8 shadow-card"
       >
         <div className="mb-6 flex items-center gap-3">
-          <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-brand-gradient">
+          <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-primary-strong">
             <Zap size={16} className="text-white" />
           </div>
           <div>
-            <p className="text-sm font-bold leading-none text-white">NexMarket</p>
-            <p className="mt-0.5 text-[11px] font-medium text-blue-400">Sign in</p>
+            <p className="text-sm font-bold leading-none text-ink">NexMarket</p>
+            <p className="mt-0.5 text-[11px] font-medium text-ink-muted">Sign in</p>
           </div>
         </div>
 
-        <label className="mb-1 block text-xs font-semibold text-slate-300" htmlFor="username">
+        <label className="mb-1 block text-xs font-semibold text-ink" htmlFor="username">
           Username
         </label>
         <input
           id="username"
           autoComplete="username"
-          className="mb-4 w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white outline-none focus:border-blue-500"
+          className="input-dark mb-4"
           value={username}
           onChange={(e) => setUsername(e.target.value)}
           required
         />
 
-        <label className="mb-1 block text-xs font-semibold text-slate-300" htmlFor="password">
+        <label className="mb-1 block text-xs font-semibold text-ink" htmlFor="password">
           Password
         </label>
         <input
           id="password"
           type="password"
           autoComplete="current-password"
-          className="mb-4 w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white outline-none focus:border-blue-500"
+          className="input-dark mb-4"
           value={password}
           onChange={(e) => setPassword(e.target.value)}
           required
         />
 
         {error && (
-          <p role="alert" className="mb-4 text-sm text-red-400">
+          <p role="alert" className="mb-4 text-sm text-danger-text">
             {error}
           </p>
         )}
@@ -89,7 +89,7 @@ export default function LoginPage() {
         <button
           type="submit"
           disabled={busy}
-          className="w-full rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-blue-500 disabled:opacity-60"
+          className="w-full btn-brand px-4 py-2.5 text-sm disabled:opacity-60"
         >
           {busy ? "Signing in…" : "Sign in"}
         </button>

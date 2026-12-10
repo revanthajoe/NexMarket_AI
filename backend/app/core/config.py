@@ -97,6 +97,16 @@ class Settings(BaseSettings):
 
     # ── Social Media ──────────────────────────────────────────────
     SOCIAL_MODE: Literal["live", "mock"] = "mock"
+    # Server-side live-publishing gate (see SocialPostingService.publish). With SOCIAL_MODE=live
+    # NOTHING is sent unless LIVE_PUBLISHING_ENABLED is true, whichever path asks (publish, retry,
+    # scheduled worker, n8n). The frontend confirmation dialog is not a control. Default: off.
+    LIVE_PUBLISHING_ENABLED: bool = False
+    # The unattended n8n pipeline `post` step publishes live only when this is ALSO true.
+    AUTO_PUBLISH_LIVE: bool = False
+    # Live-publish safety limits (see app/services/posting/safety.py).
+    LIVE_POST_DAILY_CAP: int = 20                 # per platform, rolling 24 h; -1 disables
+    LIVE_POST_MIN_INTERVAL_SECONDS: int = 60      # per platform; 0 disables
+    POST_LINK_ALLOWLIST: str = ""                 # comma-separated domains; empty = links unchanged
     META_APP_ID: str = ""
     META_APP_SECRET: str = ""
     META_ACCESS_TOKEN: str = ""
@@ -126,10 +136,18 @@ class Settings(BaseSettings):
     # fail. Point it at a tunnel (ngrok/cloudflared) or real hosting. Telegram
     # is exempt: it uploads bytes directly. Mock mode is unaffected.
     PUBLIC_MEDIA_BASE_URL: str = ""
+    TRACKING_BASE_URL: str = ""
 
     @property
     def effective_media_base_url(self) -> str:
         return self.PUBLIC_MEDIA_BASE_URL or self.STATIC_BASE_URL
+
+    # Meta Graph API version used for Instagram, Facebook and WhatsApp calls. Was hard-coded to v19.0
+    # in three adapters. Change it here when Meta retires a version; confirm with a read-only live check.
+    META_GRAPH_VERSION: str = "v26.0"
+    # Mark Instagram posts as AI-generated (Meta's `is_ai_generated` container option). NexMarket posters
+    # are AI-generated, so this is on by default; set false if Meta rejects the parameter.
+    INSTAGRAM_AI_LABEL: bool = True
 
     # ── Posting worker ────────────────────────────────────────────
     # Publishes scheduled posts once they're due and pulls engagement back from
@@ -141,6 +159,15 @@ class Settings(BaseSettings):
     WORKER_IN_PROCESS: bool = True
     SCHEDULER_INTERVAL_SECONDS: int = 60
     METRICS_SYNC_INTERVAL_SECONDS: int = 900
+
+    # Campaign pipeline liveness. A running pipeline beats every HEARTBEAT interval;
+    # no beat for STALLED seconds shows "stalled" (a warning, never a failure);
+    # no beat for RECOVERY seconds from a run owned by a previous process lets
+    # the recovery sweep declare it failed.
+    PIPELINE_HEARTBEAT_INTERVAL_SECONDS: int = 20
+    PIPELINE_STALLED_SECONDS: int = 180
+    PIPELINE_RECOVERY_SECONDS: int = 360
+    PIPELINE_RECOVERY_INTERVAL_SECONDS: int = 60
 
     # ── n8n ───────────────────────────────────────────────────────
     N8N_WEBHOOK_BASE: str = "http://localhost:5678/webhook"
@@ -182,12 +209,20 @@ class Settings(BaseSettings):
     # request waits for a slot before the API answers 503 (0 = wait forever).
     AI_MAX_CONCURRENT_GPU_JOBS: int = Field(default=1, ge=1)
     AI_GPU_QUEUE_TIMEOUT_SECONDS: int = Field(default=900, ge=0)
+    # Qwen-VL poster evaluation is bounded: a degenerate run (NaN logits, a repeated token) must end in
+    # seconds, never minutes. Attempt = one generate() call; total = across the single allowed retry.
+    QWEN_VL_MAX_NEW_TOKENS: int = Field(default=512, ge=64)
+    QWEN_VL_ATTEMPT_TIMEOUT_SECONDS: int = Field(default=150, ge=5)
+    QWEN_VL_TOTAL_TIMEOUT_SECONDS: int = Field(default=260, ge=5)
+    # bfloat16 compute avoids the fp16 overflow that produced NaN logits (see qwen_vl_service). Set
+    # to "float16" to restore the old behaviour.
+    QWEN_VL_COMPUTE_DTYPE: Literal["bfloat16", "float16"] = "bfloat16"
     # Load the small sentiment/lead models at API startup. The large models
     # always load on first use.
     AI_PREWARM_ON_STARTUP: bool = True
     LSTM_MODEL_PATH: str = "./ml/lstm/engagement_lstm.pt"
     XGBOOST_MODEL_PATH: str = "./ml/xgboost_model/lead_model.json"
-    SENTIMENT_MODEL: str = "distilbert-base-uncased-finetuned-sst-2-english"
+    SENTIMENT_MODEL: str = "cardiffnlp/twitter-xlm-roberta-base-sentiment"
 
     @field_validator(
         "SQLITE_DB_PATH",

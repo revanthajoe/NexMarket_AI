@@ -27,6 +27,7 @@ from app.api.v1.endpoints import (
     n8n_webhooks,
     auth_attempts,
     brand_kit,
+    tracking,
 )
 
 setup_logging()
@@ -86,6 +87,12 @@ async def lifespan(app: FastAPI):
         await social_posting_service.fail_unavailable_live_posts(posting_db)
         await social_posting_service.fail_interrupted_posts(posting_db)
 
+    # Campaign pipelines whose owning process is gone (no heartbeat) are failed;
+    # a run with a fresh heartbeat is never touched. The loop repeats the sweep.
+    from app.services.pipeline_state import recover_orphaned_pipelines, recovery_loop
+    async with AsyncSessionLocal() as pipeline_db:
+        await recover_orphaned_pipelines(pipeline_db)
+
     # Pre-warm ML models in background (non-blocking)
     import asyncio
 
@@ -123,6 +130,8 @@ async def lifespan(app: FastAPI):
     else:
         worker_tasks = []
         logger.info("posting_worker_external", message="run `python -m app.worker`")
+
+    worker_tasks = [*worker_tasks, asyncio.create_task(recovery_loop(), name="pipeline-recovery")]
 
     logger.info("nexmarket_started")
     yield
@@ -188,6 +197,7 @@ app.include_router(optimization.router, prefix=PREFIX)
 app.include_router(analytics.router, prefix=PREFIX)
 app.include_router(n8n_webhooks.router, prefix=PREFIX)
 app.include_router(brand_kit.router, prefix=PREFIX)
+app.include_router(tracking.router)
 app.include_router(auth_attempts.router, prefix=PREFIX)
 
 

@@ -18,6 +18,7 @@ import {
   LogOut,
   Moon,
   Sun,
+  Menu,
 } from "lucide-react";
 import { clsx } from "clsx";
 import { useTheme } from "next-themes";
@@ -77,6 +78,9 @@ export function Sidebar() {
   const pathname = usePathname();
   const { theme, setTheme } = useTheme();
   const [mounted, setMounted] = useState(false);
+  // Below the md breakpoint the sidebar is an off-canvas drawer; it used to take 240px of a 375px screen.
+  const [open, setOpen] = useState(false);
+  useEffect(() => { setOpen(false); }, [pathname]);
   const [profile, setProfile] = useState<ProfileDetails>({ name: "Revanth", role: "Student" });
 
   useEffect(() => {
@@ -103,22 +107,43 @@ export function Sidebar() {
   }
 
   return (
-    <aside className="w-60 flex-shrink-0 flex flex-col bg-slate-900 border-r border-slate-800">
+    <>
+    <div className="md:hidden fixed top-0 inset-x-0 z-30 h-12 flex items-center gap-2 px-3 bg-sidebar border-b border-line">
+      <button
+        onClick={() => setOpen((value) => !value)}
+        aria-label={open ? "Close navigation" : "Open navigation"}
+        aria-expanded={open}
+        aria-controls="app-sidebar"
+        className="p-2.5 -ml-1 rounded-lg text-ink-muted hover:text-ink"
+      >
+        <Menu size={20} />
+      </button>
+      <span className="font-bold text-ink text-sm tracking-tight">NexMarket</span>
+    </div>
+    {open && <div className="md:hidden fixed inset-0 z-30 bg-black/40" onClick={() => setOpen(false)} aria-hidden="true" />}
+    <aside
+      id="app-sidebar"
+      className={clsx(
+        "w-60 flex-shrink-0 flex flex-col bg-sidebar border-r border-line",
+        "max-md:fixed max-md:inset-y-0 max-md:left-0 max-md:z-40",
+        !open && "max-md:invisible"
+      )}
+    >
       {/* Logo & Theme Toggle */}
-      <div className="px-5 py-5 border-b border-slate-800 flex items-center justify-between">
+      <div className="px-5 py-5 border-b border-line flex items-center justify-between">
         <div className="flex items-center gap-3">
-          <div className="w-8 h-8 rounded-lg bg-brand-gradient flex items-center justify-center shadow-brand">
+          <div className="w-8 h-8 rounded-lg bg-primary-strong flex items-center justify-center">
             <Zap size={15} className="text-white" />
           </div>
           <div>
-            <p className="font-bold text-white text-sm leading-none tracking-tight">NexMarket</p>
-            <p className="text-[11px] text-blue-400 mt-0.5 font-medium">AI Platform</p>
+            <p className="font-bold text-ink text-sm leading-none tracking-tight">NexMarket</p>
+            <p className="text-[11px] text-ink-muted mt-0.5 font-medium">AI Platform</p>
           </div>
         </div>
         {mounted && (
           <button
             onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
-            className="p-1.5 rounded-lg bg-slate-800 text-slate-400 hover:text-white transition-colors border border-slate-700"
+            className="p-1.5 rounded-lg bg-panel text-ink-muted hover:text-ink hover:border-primary/50 transition-colors border border-line"
             title="Toggle theme"
           >
             {theme === 'dark' ? <Sun size={14} /> : <Moon size={14} />}
@@ -130,7 +155,7 @@ export function Sidebar() {
       <nav className="flex-1 px-3 py-4 space-y-6 overflow-y-auto">
         {NAV_GROUPS.map((group) => (
           <div key={group.title}>
-            <p className="px-3 mb-2 text-xs font-semibold text-slate-500 tracking-wider">
+            <p className="px-3 mb-2 text-xs font-semibold text-ink-muted tracking-wider">
               {group.title}
             </p>
             <div className="space-y-0.5">
@@ -142,17 +167,17 @@ export function Sidebar() {
                     href={href}
                     prefetch={true}
                     className={clsx(
-                      "flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm transition-all duration-150 nav-item",
+                      "flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm transition-colors duration-150 border-l-[3px]",
                       active
-                        ? "bg-blue-600 text-white font-semibold border-l-[3px] border-white pl-[9px]"
-                        : "text-slate-400 font-medium hover:bg-slate-800 hover:text-slate-200"
+                        ? "bg-primary-soft text-primary-text font-semibold border-primary pl-[9px]"
+                        : "text-ink-muted font-medium border-transparent pl-[9px] hover:bg-canvas hover:text-ink"
                     )}
                   >
                     <Icon
                       size={16}
                       className={clsx(
                         "flex-shrink-0",
-                        active ? "text-white" : "text-slate-400"
+                        active ? "text-primary" : "text-ink-muted"
                       )}
                     />
                     {label}
@@ -165,27 +190,28 @@ export function Sidebar() {
       </nav>
 
       {/* Footer — User Profile */}
-      <div className="px-3 py-4 border-t border-slate-800">
-        <Link href="/profile" className="flex items-center justify-between p-2 hover:bg-slate-800 rounded-lg transition-colors group">
+      <div className="px-3 py-4 border-t border-line">
+        <Link href="/profile" className="flex items-center justify-between p-2 hover:bg-canvas rounded-lg transition-colors group">
           <div className="flex items-center gap-3">
-            <div className="w-8 h-8 rounded-full bg-slate-700 flex items-center justify-center overflow-hidden flex-shrink-0">
-              <Users size={16} className="text-slate-400" />
+            <div className="w-8 h-8 rounded-full bg-canvas-muted flex items-center justify-center overflow-hidden flex-shrink-0">
+              <Users size={16} className="text-ink-muted" />
             </div>
             <div>
-              <p className="text-sm font-semibold text-white leading-none mb-1">{profile.name}</p>
-              <p className="text-[10px] text-slate-400 leading-none">{profile.role}</p>
+              <p className="text-sm font-semibold text-ink leading-none mb-1">{profile.name}</p>
+              <p className="text-[10px] text-ink-muted leading-none">{profile.role}</p>
             </div>
           </div>
-          <ChevronRight size={16} className="text-slate-500 group-hover:text-slate-300 transition-colors" />
+          <ChevronRight size={16} className="text-ink-muted group-hover:text-ink transition-colors" />
         </Link>
         <button
           onClick={logout}
-          className="mt-2 flex w-full items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium text-slate-400 transition-colors hover:bg-slate-800 hover:text-slate-200"
+          className="mt-2 flex w-full items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium text-ink-muted transition-colors hover:bg-canvas hover:text-ink"
         >
           <LogOut size={16} className="flex-shrink-0" />
           Sign out
         </button>
       </div>
     </aside>
+    </>
   );
 }

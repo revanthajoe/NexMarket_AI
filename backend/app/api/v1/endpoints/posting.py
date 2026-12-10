@@ -5,20 +5,23 @@ from datetime import datetime
 from typing import Any, Dict, List
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
-from sqlalchemy import select, text as sql_text
+from sqlalchemy import select, text as sql_text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.core.logging import get_logger
 from app.db.session import get_db
-from app.models.models import Campaign, SocialPost
+from app.models.models import Campaign, CreativeApproval, SocialPost
 from app.services.posting.adapters import redact_credentials
-from app.schemas.schemas import CampaignPublishRequest, PostRequest, PostStatusRead
+from app.schemas.schemas import CampaignPublishRequest, CreativeApprovalRequest, PostRequest, PostStatusRead
 from app.services.posting.posting_service import (
     SUPPORTED_PLATFORMS,
     UNCONFIRMED_NOTE,
     is_delivery_unconfirmed,
+    live_publishing_blocked,
     resolve_post_image,
     resolve_post_text,
+    select_post_creative,
     social_posting_service,
 )
 from app.core.security import (
@@ -66,6 +69,13 @@ async def _run_publish(post_id: str, text: str, image_url: str | None) -> None:
             )
 
 
+def _require_live_gate_open() -> None:
+    """Server-side live gate: refuse before any row or background task is created."""
+    blocked = live_publishing_blocked()
+    if blocked:
+        raise HTTPException(status_code=403, detail=blocked)
+
+
 @router.post("/publish", response_model=PostStatusRead)
 async def publish_post(
     payload: PostRequest,
@@ -73,6 +83,7 @@ async def publish_post(
     db: AsyncSession = Depends(get_db),
     _: None = Depends(require_app_api_key),
 ):
+    _require_live_gate_open()
     # Serialize concurrent publishes of the same campaign so the dedupe lookup
     # below cannot race. SQLite has no row locks, but this UPDATE opens a write
     # transaction that holds the (single) write lock until commit, which has the
@@ -96,6 +107,14 @@ async def publish_post(
         ).scalar_one_or_none()
     if not campaign:
         raise HTTPException(status_code=404, detail="Campaign not found")
+
+    try:
+        ad, poster = await select_post_creative(
+            db, campaign.id, payload.platform, payload.ad_copy_id, payload.poster_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    payload = payload.model_copy(update={"ad_copy_id": ad.id if ad else None, "poster_id": poster.id if poster else None})
 
     existing = (
         await db.execute(
@@ -181,6 +200,7 @@ async def publish_campaign_to_platforms(
     property of the per-row model and the per-task publish below, not of any
     aggregate status, which is why no combined status is returned.
     """
+    _require_live_gate_open()
     campaign = await db.get(Campaign, campaign_id)
     if not campaign:
         raise HTTPException(status_code=404, detail="Campaign not found")
@@ -195,34 +215,13 @@ async def publish_campaign_to_platforms(
             ),
         )
 
-    text = await resolve_post_text(db, campaign_id, payload.ad_copy_id)
-    image_url = await resolve_post_image(db, payload.poster_id)
-
-    scheduled = bool(payload.scheduled_at and payload.scheduled_at > datetime.utcnow())
-    if scheduled:
-        posts = [
-            SocialPost(
-                campaign_id=campaign_id, platform=platform,
-                ad_copy_id=payload.ad_copy_id, poster_id=payload.poster_id,
-                scheduled_at=payload.scheduled_at, status="pending",
-            )
-            for platform in payload.platforms
-        ]
-        for sp in posts:
-            db.add(sp)
-        await db.flush()
-        for sp in posts:
-            await db.refresh(sp)
-        for sp in posts:
-            await social_posting_service.schedule(db, sp)
-        return posts
-
-    # create_posts_for_platforms() commits with status="posting" already set —
-    # see its docstring for why the ordering (status set before commit) matters.
-    posts = await social_posting_service.create_posts_for_platforms(
-        db, campaign_id, payload.platforms, payload.ad_copy_id, payload.poster_id,
-    )
-    post_ids = [sp.id for sp in posts]
+    try:
+        posts, claimed = await social_posting_service.claim_posts_for_platforms(
+            db, campaign_id, payload.platforms, payload.ad_copy_id, payload.poster_id, payload.scheduled_at,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    post_ids = [sp.id for sp in claimed]
 
     async def publish_all():
         from app.db.session import AsyncSessionLocal
@@ -232,10 +231,54 @@ async def publish_campaign_to_platforms(
                 sp = await bg_db.get(SocialPost, pid)
                 if sp is not None:
                     sps.append(sp)
-            await social_posting_service.publish_platforms(bg_db, sps, text, image_url)
+            await social_posting_service.publish_platforms(bg_db, sps)
 
-    background_tasks.add_task(publish_all)
+    if post_ids:
+        background_tasks.add_task(publish_all)
     return posts
+
+
+@router.post("/campaign/{campaign_id}/approve")
+async def approve_creative(
+    campaign_id: str,
+    payload: CreativeApprovalRequest,
+    db: AsyncSession = Depends(get_db),
+    _: None = Depends(require_app_api_key),
+):
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+    from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+    if not await social_posting_service._lock_campaign(db, campaign_id):
+        raise HTTPException(status_code=404, detail="Campaign not found")
+    campaign = await db.get(Campaign, campaign_id)
+    try:
+        ad, poster = await select_post_creative(db, campaign_id, payload.platform, payload.ad_copy_id, payload.poster_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if ad.fallback or ad.platform != payload.platform or poster.provider == "mock":
+        raise HTTPException(status_code=422, detail="Select a generated poster and non-fallback copy for this platform")
+    insert = sqlite_insert if db.get_bind().dialect.name == "sqlite" else pg_insert
+    stmt = insert(CreativeApproval).values(platform=payload.platform, poster_id=poster.id, ad_copy_id=ad.id)
+    await db.execute(stmt.on_conflict_do_nothing(index_elements=["platform", "poster_id", "ad_copy_id"]))
+
+    scheduled = []
+    if campaign.post_schedule and campaign.post_schedule > datetime.utcnow():
+        await db.execute(update(SocialPost).where(
+            SocialPost.campaign_id == campaign.id,
+            SocialPost.platform == payload.platform,
+            SocialPost.requires_approval.is_(True),
+            SocialPost.status == "scheduled",
+            SocialPost.scheduled_at == campaign.post_schedule,
+            (SocialPost.poster_id.is_distinct_from(poster.id) | SocialPost.ad_copy_id.is_distinct_from(ad.id)),
+        ).values(status="cancelled"))
+        rows, _ = await social_posting_service.claim_posts_for_platforms(
+            db, campaign.id, [payload.platform], ad.id, poster.id, campaign.post_schedule,
+            requires_approval=True,
+        )
+        scheduled = [row.id for row in rows if row.status == "scheduled"]
+    else:
+        await db.commit()
+    return {"approved": True, "scheduled_post_ids": scheduled}
 
 
 @router.get("/campaign/{campaign_id}", response_model=List[PostStatusRead], dependencies=[Depends(require_app_or_n8n_access)])
@@ -264,6 +307,7 @@ async def retry_post(
     db: AsyncSession = Depends(get_db),
     _: None = Depends(require_app_api_key),
 ):
+    _require_live_gate_open()
     post = await db.get(SocialPost, post_id)
     if not post:
         raise HTTPException(status_code=404, detail="Post not found")
@@ -282,21 +326,41 @@ async def retry_post(
     # response_payload["text"] — nothing ever wrote that key, so every retry
     # re-posted the literal placeholder string instead of the campaign copy,
     # and it passed no image_url so the poster was silently dropped.
-    text = await resolve_post_text(db, post.campaign_id, post.ad_copy_id)
-    image_url = await resolve_post_image(db, post.poster_id)
+    text = await resolve_post_text(db, post.campaign_id, post.ad_copy_id, post.platform)
+    image_url = await resolve_post_image(db, post.poster_id, post.campaign_id)
 
     # Set the status and COMMIT before scheduling the task, exactly as
     # publish_post() does above. Assigning it after add_task() leaves the
     # attribute dirty on this request's session, so get_db()'s post-yield
     # commit flushes "posting" over the background task's "posted" — the row
     # ends up published but permanently reported as in-flight.
-    post.retry_count = 0
-    post.status = "posting"
+    # Atomic claim: of several concurrent retries only one flips failed/pending -> posting; the
+    # others see rowcount 0 and must not send.
+    claim = await db.execute(
+        update(SocialPost)
+        .where(SocialPost.id == post_id)
+        .where(SocialPost.status.in_(("failed", "pending")))
+        .values(status="posting", retry_count=0)
+    )
+    if claim.rowcount != 1:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="This post is already being sent or has been sent.")
     await db.commit()
     await db.refresh(post)
 
     background_tasks.add_task(_run_publish, post_id, text, image_url)
     return post
+
+
+@router.get("/health/live-gate", dependencies=[Depends(require_app_or_n8n_access)])
+async def live_gate_status():
+    """Whether real publishing is allowed on this server (the server-side gate, not a UI setting)."""
+    return {
+        "social_mode": settings.SOCIAL_MODE,
+        "live_publishing_enabled": settings.LIVE_PUBLISHING_ENABLED,
+        "auto_publish_live": settings.AUTO_PUBLISH_LIVE,
+        "publishing_blocked": live_publishing_blocked(),
+    }
 
 
 @router.get("/health/platforms", dependencies=[Depends(require_app_or_n8n_access)])
@@ -347,8 +411,8 @@ async def run_scheduled_posts(
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
 async def _resolve_text(db: AsyncSession, payload: PostRequest) -> str:
-    return await resolve_post_text(db, payload.campaign_id, payload.ad_copy_id)
+    return await resolve_post_text(db, payload.campaign_id, payload.ad_copy_id, payload.platform)
 
 
 async def _resolve_image(db: AsyncSession, payload: PostRequest):
-    return await resolve_post_image(db, payload.poster_id)
+    return await resolve_post_image(db, payload.poster_id, payload.campaign_id)

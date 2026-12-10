@@ -4,6 +4,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ai.gpu_guard import GpuBusyError
 from app.db.session import get_db
 from app.core.security import require_app_api_key
 from app.models.models import Campaign, SentimentResult
@@ -36,6 +37,8 @@ async def analyze_sentiment(
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except GpuBusyError:
+        raise  # 503 + Retry-After via the global handler (a RuntimeError subclass, so it must come first)
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     results = analysis["results"]

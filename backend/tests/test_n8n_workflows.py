@@ -20,7 +20,7 @@ PROVISION = REPO / "n8n" / "provision" / "provision.mjs"
 
 CREDENTIAL_ID = "nexmarket-backend-key"
 ERROR_WORKFLOW_ID = "nexmarket-error-handler"
-KNOWN_PLACEHOLDERS = {"__BACKEND_URL__", "__NOTIFY_WEBHOOK_URL__"}
+KNOWN_PLACEHOLDERS = {"__BACKEND_URL__", "__NOTIFY_WEBHOOK_URL__", "__TIMEZONE__"}
 EXPECTED = {
     "campaign_pipeline.json": "nexmarket-campaign-pipeline",
     "automatic_posting.json": "nexmarket-automatic-posting",
@@ -139,8 +139,12 @@ def test_every_workflow_except_the_handler_reports_failures_to_it(workflow):
 
 def test_campaign_pipeline_keeps_the_nodes_other_checks_rely_on_and_answers_immediately():
     wf = _load("campaign_pipeline.json")
-    names = {n["name"] for n in wf["nodes"]}
-    assert {"Trigger Creation", "Trigger Publish", "Wait Analytics", "Trigger Learning"} <= names
+    nodes = {node["name"]: node for node in wf["nodes"]}
+    backend_calls = [node for node in nodes.values() if node["type"] == "n8n-nodes-base.httpRequest"]
+    assert {node["name"] for node in backend_calls} == {"Trigger Creation", "Poll Creation Status"}
+    assert "...$('Webhook Trigger').first().json.body" in nodes["Trigger Creation"]["parameters"]["jsonBody"]
+    assert "run_id=" in nodes["Poll Creation Status"]["parameters"]["url"]
+    assert nodes["Check Creation Complete"]["parameters"]["conditions"]["conditions"][0]["leftValue"] == "={{ $json.pipeline_state }}"
     webhook = next(n for n in wf["nodes"] if n["type"] == "n8n-nodes-base.webhook")
     # The backend's hand-off call times out after 5s; a webhook that answers only at the end of the
     # pipeline made it time out and ALSO start a local run.
@@ -207,7 +211,7 @@ def test_backend_urls_target_endpoints_that_exist():
                 f"{name}: {method} {path} is not a backend route"
             )
             checked += 1
-    assert checked >= 12
+    assert checked >= 8
 
 
 # ── Provisioning script ──────────────────────────────────────────────────────

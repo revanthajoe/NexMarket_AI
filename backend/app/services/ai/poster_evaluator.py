@@ -12,31 +12,16 @@ from __future__ import annotations
 import logging
 
 from ai.gpu_guard import GpuBusyError
+from ai.vision.evaluation_schema import REASON_UNAVAILABLE, unscored_evaluation, validate_evaluation
 from app.core.config import settings
 from app.core.logging import get_logger
 from app.prompts.templates import VISION_EVALUATION_SYSTEM_PROMPT, VISION_EVALUATION_USER_PROMPT
 
 logger = get_logger(__name__)
 
-_FALLBACK_EVALUATION = {
-    "overall_score":      0.0,
-    "dimensions": {
-        "readability":   0,
-        "layout":        0,
-        "branding":      68,
-        "contrast":      82,
-        "cta_visibility":75,
-        "visual_appeal": 65,
-    },
-    "strengths":   ["Strong color contrast", "CTA is prominent", "Product name is visible"],
-    "weaknesses":  ["Background texture competes with text"],
-    "suggestions": ["Add whitespace around headline", "Use one accent color for CTA"],
-    "verdict":     "good",
-    # Marks the score as synthetic. Without this a broken evaluator silently
-    # reports 72.5 — above the 70 approval threshold — so every poster reads as
-    # "approved on attempt 1" and the improvement retry never fires.
-    "fallback":    True,
-}
+# The single unscored shape lives with the validator; a failed evaluation is never given invented
+# dimensions, strengths or a "good" verdict. `_FALLBACK_EVALUATION` stays as a read-only alias.
+_FALLBACK_EVALUATION = unscored_evaluation(REASON_UNAVAILABLE)
 
 
 class PosterEvaluatorService:
@@ -57,13 +42,18 @@ class PosterEvaluatorService:
                 image_url, VISION_EVALUATION_SYSTEM_PROMPT, user_prompt,
             )
             if raw:
-                return self.normalize(raw)
+                # Already-unscored results pass through; anything else is re-validated so a service
+                # that returned a malformed dict can never become a score.
+                if raw.get("fallback") or validate_evaluation(raw) is not None:
+                    return self.normalize(raw)
+                logger.warning("poster_evaluate_invalid_result keys=%s", sorted(raw)[:8])
+                return self.normalize(unscored_evaluation("invalid_output"))
         except GpuBusyError:
             raise  # busy is not a bad poster; let the API answer 503
         except Exception as exc:
             logger.warning("poster_evaluate_fallback error=%s", exc)
 
-        return self.normalize(_FALLBACK_EVALUATION)
+        return self.normalize(unscored_evaluation(REASON_UNAVAILABLE))
 
     def normalize(self, raw: dict) -> dict:
         """Flatten raw dict into the schema expected by the ORM."""
@@ -92,6 +82,8 @@ class PosterEvaluatorService:
             "issues":              issues if isinstance(issues, list) else [],
             "recommendations":     recommendations if isinstance(recommendations, list) else [],
             "fallback":            bool(raw.get("fallback", False)),
+            "unscored":            bool(raw.get("fallback", False)),
+            "reason":              raw.get("reason"),
             "source_type":          "FALLBACK" if raw.get("fallback", False) else "PREDICTED",
             "source_system":        "local_qwen_vl",
             "model_name":           None if raw.get("fallback", False) else "Qwen/Qwen2.5-VL-3B-Instruct",

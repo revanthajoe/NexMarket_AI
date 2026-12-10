@@ -115,3 +115,35 @@ async def test_model_load_preserves_configured_vram_reserve(monkeypatch):
         await ModelManager.get()._load("qwen_llm", service)
 
     assert service.loaded is False
+
+
+def test_purge_returns_freed_heap_to_the_os(monkeypatch):
+    """Without this, unloading SDXL leaves ~7 GB resident and the next model load OOM-kills the container."""
+    calls = []
+
+    class FakeLibc:
+        def malloc_trim(self, pad):
+            calls.append(pad)
+
+    monkeypatch.setattr(memory_manager.sys, "platform", "linux")
+    monkeypatch.setattr(memory_manager.ctypes, "CDLL", lambda name: FakeLibc())
+    monkeypatch.setattr(memory_manager, "_log_vram_internal", lambda *_args: None)
+
+    memory_manager.purge()
+
+    assert calls == [0]
+
+
+@pytest.mark.parametrize("platform, loader_error", [("win32", None), ("linux", OSError("no libc.so.6")), ("linux", AttributeError("no malloc_trim"))])
+def test_heap_release_never_fails_an_unload(monkeypatch, platform, loader_error):
+    def loader(name):
+        if loader_error is not None:
+            raise loader_error
+        raise AssertionError("must not be loaded on this platform")
+
+    monkeypatch.setattr(memory_manager.sys, "platform", platform)
+    monkeypatch.setattr(memory_manager.ctypes, "CDLL", loader)
+    monkeypatch.setattr(memory_manager, "_log_vram_internal", lambda *_args: None)
+
+    memory_manager.purge()  # must not raise
+

@@ -14,12 +14,11 @@ Lifecycle:
 from __future__ import annotations
 
 import base64
-import json
-import math
 import logging
-import re
+import threading
+import time
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import httpx
 
@@ -28,30 +27,47 @@ from ai.quantization import get_bnb_4bit_config
 from ai.device_manager import device_manager, model_input_device
 from ai import memory_manager
 from ai.model_registry import get_spec
+from ai.vision.evaluation_schema import (  # noqa: F401  (re-exported: callers and tests import them from here)
+    REASON_DEGENERATE, REASON_INVALID_OUTPUT, REASON_NAN_LOGITS, REASON_TIMEOUT, REASON_UNAVAILABLE,
+    _CORE_DIMENSIONS, _FALLBACK_EVAL, _TEXT_LISTS, _extract_json, _is_score,
+    parse_evaluation, unscored_evaluation, validate_evaluation,
+)
 
 logger = logging.getLogger(__name__)
 
 _SPEC = get_spec("qwen_vl")
-_MAX_NEW_TOKENS = 1024
 
-# Synthetic evaluation used when vision inference cannot run at all: the
-# helper is unavailable, the call fails, or the model returns unparsable JSON.
-# It is always marked `fallback` so no consumer can mistake it for a real score.
-_FALLBACK_EVAL = {
-    # All zeros on purpose: this is "unscored", not a mediocre-but-passing 72. Consumers must check
-    # `fallback` (the API/UI show the poster as Unscored and the generator treats it as unknown).
-    "overall_score": 0,
-    "dimensions": {
-        "readability": 0, "layout": 0, "branding": 0,
-        "contrast": 0, "cta_visibility": 0, "visual_appeal": 0,
-    },
-    "strengths":   [],
-    "weaknesses":  [],
-    "suggestions": [],
-    "verdict": "unscored",
-    "fallback": True,   # synthetic: vision inference did not produce a valid evaluation
-    "unscored": True,
-}
+# Bounds come from settings (QWEN_VL_*), read lazily so this module stays importable without them.
+_DEFAULT_MAX_NEW_TOKENS = 512
+_DEFAULT_ATTEMPT_TIMEOUT = 150.0
+_DEFAULT_TOTAL_TIMEOUT = 260.0
+# A reduced image budget for the single retry (pixels): fewer visual tokens, different numerics.
+_RETRY_MAX_PIXELS = 448 * 448
+
+
+def _compute_dtype():
+    """bfloat16 by default. In fp16 the Qwen2.5-VL vision tower overflows to inf/NaN on some images
+    (observed: Hindi/Devanagari posters), which turns every logit into NaN and the output into '!!!!'.
+    Falls back to fp16 when the GPU has no bfloat16 or QWEN_VL_COMPUTE_DTYPE=float16."""
+    import torch
+    try:
+        from app.core.config import settings
+        wanted = settings.QWEN_VL_COMPUTE_DTYPE
+    except Exception:
+        wanted = "bfloat16"
+    if wanted == "bfloat16" and device_manager.info.has_cuda and torch.cuda.is_bf16_supported():
+        return torch.bfloat16
+    return torch.float16
+
+
+def _limits() -> tuple[int, float, float]:
+    try:
+        from app.core.config import settings
+        return (int(settings.QWEN_VL_MAX_NEW_TOKENS),
+                float(settings.QWEN_VL_ATTEMPT_TIMEOUT_SECONDS),
+                float(settings.QWEN_VL_TOTAL_TIMEOUT_SECONDS))
+    except Exception:
+        return _DEFAULT_MAX_NEW_TOKENS, _DEFAULT_ATTEMPT_TIMEOUT, _DEFAULT_TOTAL_TIMEOUT
 
 
 class QwenVLService(BaseModelService):
@@ -64,7 +80,8 @@ class QwenVLService(BaseModelService):
     def _do_load(self) -> None:
         from transformers import Qwen2_5_VLForConditionalGeneration, AutoProcessor
 
-        bnb_config = get_bnb_4bit_config() if _SPEC.use_4bit else None
+        dtype = _compute_dtype()
+        bnb_config = get_bnb_4bit_config(dtype) if _SPEC.use_4bit else None
         
         # Use PyTorch's native SDPA instead of flash_attention_2 which requires custom compilation
         attn_impl  = "sdpa" if (_SPEC.flash_attn and device_manager.info.has_cuda) else "eager"
@@ -93,6 +110,8 @@ class QwenVLService(BaseModelService):
         )
         if bnb_config:
             load_kwargs["quantization_config"] = bnb_config
+            # The non-quantised parts (vision tower, norms, lm_head) load in this dtype too.
+            load_kwargs["torch_dtype"] = dtype
             load_kwargs["device_map"] = "auto"
         else:
             load_kwargs["torch_dtype"] = device_manager.compute_dtype()
@@ -124,19 +143,26 @@ class QwenVLService(BaseModelService):
 
     # ── Public inference API ──────────────────────────────────────────────────
 
-    def evaluate(self, image_url: str, system_prompt: str, user_prompt: str) -> dict:
+    def evaluate(
+        self,
+        image_url: str,
+        system_prompt: str,
+        user_prompt: str,
+        cancel: Optional[threading.Event] = None,
+    ) -> dict:
         """
         Evaluate a marketing poster image.
 
         image_url: http(s) URL or local file path.
-        Returns normalised evaluation dict.
+        Returns a validated evaluation dict, or the unscored shape (never raises, never invents a score).
+        `cancel` lets the async caller stop the decode loop within a token.
         """
         try:
             img_b64, mime = _load_image_as_base64(image_url)
-            return self._run_vision(img_b64, mime, system_prompt, user_prompt)
+            return self._run_vision(img_b64, mime, system_prompt, user_prompt, cancel)
         except Exception as exc:
             logger.error("qwen_vl evaluate failed: %s", exc)
-            return dict(_FALLBACK_EVAL)
+            return unscored_evaluation(REASON_UNAVAILABLE)
 
     # ── Internal ──────────────────────────────────────────────────────────────
 
@@ -146,56 +172,67 @@ class QwenVLService(BaseModelService):
         mime: str,
         system_prompt: str,
         user_prompt: str,
+        cancel: Optional[threading.Event] = None,
     ) -> dict:
         import torch
-
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {
-                "role": "user",
-                "content": [
-                    {
-                        "type": "image",
-                        "image": f"data:{mime};base64,{img_b64}",
-                    },
-                    {"type": "text", "text": user_prompt},
-                ],
-            },
-        ]
+        from ai.vision.generation_guard import GenerationGuard
+        from transformers import LogitsProcessorList, StoppingCriteriaList
 
         try:
             from qwen_vl_utils import process_vision_info
         except ImportError:
-            # Without qwen_vl_utils the image can never be prepared, so any
-            # generation would score a poster the model never saw — a number
-            # that reads as an evaluation but is grounded in nothing. Return the
-            # clearly-marked synthetic fallback rather than guessing.
-            logger.warning("qwen_vl qwen_vl_utils unavailable - returning fallback evaluation")
-            return dict(_FALLBACK_EVAL)
+            # Without qwen_vl_utils the image can never be prepared, so any generation would score a
+            # poster the model never saw. Return the clearly-marked unscored result instead.
+            logger.warning("qwen_vl qwen_vl_utils unavailable - returning unscored evaluation")
+            return unscored_evaluation(REASON_UNAVAILABLE)
 
-        image_inputs, video_inputs = process_vision_info(messages)
-        text = self._processor.apply_chat_template(
-            messages, tokenize=False, add_generation_prompt=True
-        )
-        inputs = self._processor(
-            text          = [text],
-            images        = image_inputs,
-            videos        = video_inputs,
-            return_tensors = "pt",
-            padding       = True,
-        ).to(model_input_device(self._model))
+        def build_inputs(max_pixels: Optional[int]):
+            image = {"type": "image", "image": f"data:{mime};base64,{img_b64}"}
+            if max_pixels:
+                image["max_pixels"] = max_pixels
+            messages = [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": [image, {"type": "text", "text": user_prompt}]},
+            ]
+            image_inputs, video_inputs = process_vision_info(messages)
+            text = self._processor.apply_chat_template(
+                messages, tokenize=False, add_generation_prompt=True
+            )
+            return self._processor(
+                text=[text], images=image_inputs, videos=video_inputs,
+                return_tensors="pt", padding=True,
+            ).to(model_input_device(self._model))
 
-        def generate(sampled: bool) -> str:
-            kwargs = dict(max_new_tokens=_MAX_NEW_TOKENS)
-            if sampled:
-                # The retry differs from the first (greedy) attempt, otherwise it would only repeat it.
-                kwargs.update(do_sample=True, temperature=0.3, top_p=0.9)
-            else:
-                kwargs.update(do_sample=False)
-            with torch.no_grad():
-                output_ids = self._model.generate(**inputs, **kwargs)
-            trimmed = [out[len(inp):] for inp, out in zip(inputs["input_ids"], output_ids)]
-            return self._processor.batch_decode(trimmed, skip_special_tokens=True)[0].strip()
+        max_new_tokens, _, _ = _limits()
+
+        def generate(attempt: int, deadline: float) -> tuple[str, Optional[str]]:
+            """One bounded greedy generate(). Returns (text, stop_reason); the reason is a REASON_* or None."""
+            inputs = build_inputs(_RETRY_MAX_PIXELS if attempt > 1 else None)
+            prompt_len = inputs["input_ids"].shape[1]
+            tokenizer = self._processor.tokenizer
+            guard = GenerationGuard(
+                prompt_len, deadline,
+                decode=lambda ids: tokenizer.decode(ids, skip_special_tokens=True),
+                cancel=cancel,
+            )
+            try:
+                with torch.no_grad():
+                    # Greedy only. Sampling raises ("probability tensor contains inf/nan") when the
+                    # logits are broken, which is exactly the case a retry has to survive.
+                    output_ids = self._model.generate(
+                        **inputs, max_new_tokens=max_new_tokens, do_sample=False,
+                        stopping_criteria=StoppingCriteriaList([guard]),
+                        logits_processor=LogitsProcessorList([guard.detector]),
+                    )
+            finally:
+                del inputs
+                # Return the allocator cache between attempts: on a 6 GB card a cache that has grown
+                # past physical VRAM spills into shared memory and every later step crawls.
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            trimmed = output_ids[0][prompt_len:]
+            text = self._processor.batch_decode([trimmed], skip_special_tokens=True)[0].strip()
+            return text, guard.reason
 
         return evaluate_with_retry(generate)
 
@@ -222,83 +259,54 @@ def _load_image_as_base64(image_url: str) -> tuple[str, str]:
     return base64.b64encode(data).decode(), mime
 
 
-_CORE_DIMENSIONS = ("readability", "layout", "branding", "contrast", "cta_visibility", "visual_appeal")
-_TEXT_LISTS = ("strengths", "weaknesses", "suggestions")
+def evaluate_with_retry(
+    generate: Callable[[int, float], tuple],
+    attempt_timeout: Optional[float] = None,
+    total_timeout: Optional[float] = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> dict:
+    """Run `generate(attempt, deadline)` and validate it; at most ONE retry, then an unscored result.
 
-
-def _is_score(value) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-        and 0 <= value <= 100
-    )
-
-
-def _extract_json(raw: str):
-    """The JSON value in a model reply (code fences / prose around it tolerated), or None."""
-    cleaned = re.sub(r"^```(?:json)?", "", raw.strip(), flags=re.IGNORECASE)
-    cleaned = re.sub(r"```$", "", cleaned.strip()).strip()
-    for candidate in (cleaned, _outermost_object(cleaned)):
-        if candidate:
-            try:
-                return json.loads(candidate)
-            except (json.JSONDecodeError, ValueError):
-                continue
-    return None
-
-
-def _outermost_object(text: str):
-    start, end = text.find("{"), text.rfind("}")
-    return text[start: end + 1] if start != -1 and end > start else None
-
-
-def validate_evaluation(parsed) -> dict | None:
-    """Return a cleaned evaluation, or None if the structure or any score is not trustworthy.
-
-    A reply can be valid JSON and still be garbage (a list, a missing score, 150/100, "high"), and a
-    quantised model sometimes emits only "!!!!..." tokens. Neither may be turned into a score.
+    `generate` returns (text, stop_reason) where stop_reason is None or a REASON_* (the run was ended
+    by the generation guard). Policy:
+      * every attempt gets deadline = min(now + attempt_timeout, start + total_timeout);
+      * a timeout is never retried (a second run would only burn the same time again);
+      * a retry is attempted only if the budget still has room for a meaningful run;
+      * exhaustion returns the unscored shape with the reason of the LAST failure.
     """
-    if not isinstance(parsed, dict) or not _is_score(parsed.get("overall_score")):
-        return None
-    dims = parsed.get("dimensions")
-    if not isinstance(dims, dict):
-        return None
-    for key in _CORE_DIMENSIONS:
-        if not _is_score(dims.get(key)):
-            return None
-    for key, value in dims.items():  # any extra dimension that is present must also be sane
-        if not _is_score(value):
-            return None
-    cleaned = {k: v for k, v in parsed.items() if k not in _TEXT_LISTS}
-    for key in _TEXT_LISTS:
-        value = parsed.get(key, [])
-        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
-            return None
-        cleaned[key] = value
-    return cleaned
-
-
-def parse_evaluation(raw: str) -> dict | None:
-    return validate_evaluation(_extract_json(raw))
-
-
-def evaluate_with_retry(generate) -> dict:
-    """Run `generate(sampled)` and validate; at most ONE retry, then an explicit unscored result.
-
-    The result of a failure is never a plausible number: it is the flagged all-zero `_FALLBACK_EVAL`.
-    """
-    for attempt, sampled in enumerate((False, True), start=1):
-        raw = generate(sampled)
-        parsed = parse_evaluation(raw)
+    d_attempt, d_total = _limits()[1], _limits()[2]
+    attempt_timeout = d_attempt if attempt_timeout is None else attempt_timeout
+    total_timeout = d_total if total_timeout is None else total_timeout
+    start = clock()
+    reason = REASON_INVALID_OUTPUT
+    raw_head = ""
+    for attempt in (1, 2):
+        now = clock()
+        if attempt > 1 and (start + total_timeout) - now < 10:
+            logger.warning("qwen_vl retry skipped: total budget %.0fs exhausted", total_timeout)
+            break
+        deadline = min(now + attempt_timeout, start + total_timeout)
+        try:
+            raw, stop = generate(attempt, deadline)
+        except Exception as exc:
+            logger.warning("qwen_vl generate_error attempt=%d error=%s", attempt, exc)
+            raw, stop = "", REASON_UNAVAILABLE
+        parsed = None if stop else parse_evaluation(raw)
         if parsed is not None:
             if attempt > 1:
                 logger.info("qwen_vl valid evaluation on retry")
             return parsed
-        logger.warning("qwen_vl invalid_evaluation attempt=%d raw_head=%r", attempt, raw[:120])
-    return dict(_FALLBACK_EVAL)
+        reason = stop or REASON_INVALID_OUTPUT
+        raw_head = raw
+        logger.warning(
+            "qwen_vl invalid_evaluation attempt=%d reason=%s elapsed=%.1fs raw_head=%r",
+            attempt, reason, clock() - start, raw[:120],
+        )
+        if reason in (REASON_TIMEOUT, REASON_UNAVAILABLE):
+            break   # same cost again, same outcome
+    return unscored_evaluation(reason, raw_head)
 
 
 def _parse_json_eval(raw: str) -> dict:
-    """Validated evaluation from a model reply, else the unscored fallback (a copy: callers annotate it)."""
-    return parse_evaluation(raw) or dict(_FALLBACK_EVAL)
+    """Validated evaluation from a model reply, else the unscored result (a fresh dict: callers annotate it)."""
+    return parse_evaluation(raw) or unscored_evaluation(REASON_INVALID_OUTPUT, raw)

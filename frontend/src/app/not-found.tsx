@@ -13,7 +13,7 @@ export default function NotFound() {
       </p>
       <Link
         href="/"
-        className="btn-brand mt-6 px-5 py-2.5 rounded-xl text-sm font-semibold flex items-center gap-2"
+        className="btn-brand mt-6 px-5 py-2.5 rounded-lg text-sm font-semibold flex items-center gap-2"
       >
         <Home size={15} />
         Return to Dashboard

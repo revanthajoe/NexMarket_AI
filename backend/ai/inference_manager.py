@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from typing import List, Optional
 
 from ai.gpu_guard import gpu_guard
@@ -68,12 +69,38 @@ class InferenceManager:
         system_prompt: str,
         user_prompt: str,
     ) -> dict:
-        """Evaluate a poster image using Qwen2.5-VL-3B-Instruct."""
+        """Evaluate a poster image using Qwen2.5-VL-3B-Instruct, bounded in time.
+
+        The decode loop enforces its own per-attempt and total deadlines. This adds an outer guard so
+        the request still returns if the worker lags (e.g. a slow prefill): on expiry the loop is told
+        to stop via a cancel flag and given a short grace period to finish. The GPU slot is only
+        released after the thread has stopped (or the grace period is over), never while it is still
+        generating, so a lagging evaluation cannot overlap another GPU job.
+        """
+        from ai.vision.evaluation_schema import REASON_TIMEOUT, unscored_evaluation
+        from ai.vision.qwen_vl_service import _limits
+
+        _, _, total = _limits()
+        hard_limit, grace = total + 20.0, 20.0
         async with gpu_guard.slot("qwen_vl"), model_manager.session("qwen_vl") as svc:
-            loop = asyncio.get_event_loop()
-            return await loop.run_in_executor(
-                None, lambda: svc.evaluate(image_url, system_prompt, user_prompt)
+            loop = asyncio.get_running_loop()
+            cancel = threading.Event()
+            fut = loop.run_in_executor(
+                None, lambda: svc.evaluate(image_url, system_prompt, user_prompt, cancel=cancel)
             )
+            try:
+                return await asyncio.wait_for(asyncio.shield(fut), timeout=hard_limit)
+            except asyncio.CancelledError:
+                cancel.set()   # client went away: stop the decode loop so the slot is not held for minutes
+                raise
+            except asyncio.TimeoutError:
+                logger.error("qwen_vl hard_timeout after %.0fs; stopping the decode loop", hard_limit)
+                cancel.set()
+                try:
+                    await asyncio.wait_for(asyncio.shield(fut), timeout=grace)
+                except Exception:
+                    logger.error("qwen_vl worker still running %.0fs after cancel; releasing the slot", grace)
+                return unscored_evaluation(REASON_TIMEOUT)
 
     # ─────────────────────────────────────────────────────────────────────────
     # 3. ADVERTISEMENT GENERATION (priority 3 — Qwen2.5-3B)
@@ -170,15 +197,22 @@ class InferenceManager:
         budget: Optional[float] = None,
         target_audience: Optional[str] = None,
         platform_history: Optional[dict] = None,
+        platforms: Optional[List[str]] = None,
     ) -> dict:
         """Run Thompson Sampling bandit optimisation (CPU, DB load)."""
         return await bandit_service.select_arm(
-            campaign_goal, budget, target_audience, platform_history=platform_history
+            campaign_goal, budget, target_audience, platform_history=platform_history, platforms=platforms,
         )
 
-    async def record_campaign_result(self, platform: str, clicked: bool, campaign_goal: str = None, target_audience: str = None) -> None:
-        """Feed real-world click result back to the bandit."""
-        await bandit_service.record_reward(platform, clicked, campaign_goal, target_audience)
+    async def record_campaign_result(
+        self, platform: str, clicked: bool, campaign_goal: str = None, target_audience: str = None,
+        clicks: Optional[int] = None, impressions: Optional[int] = None,
+        db=None,
+    ) -> None:
+        """Feed real-world click results back to the bandit (binomial when impressions are known)."""
+        await bandit_service.record_reward(
+            platform, clicked, campaign_goal, target_audience, clicks=clicks, impressions=impressions, db=db,
+        )
 
     # ─────────────────────────────────────────────────────────────────────────
     # System status

@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import toast from "react-hot-toast";
 import { Loader2, Megaphone, ChevronRight } from "lucide-react";
 import { api, PIPELINE_STEPS, LANGUAGES, CampaignCreate } from "@/lib/api";
+import { localInputNow, localInputToUtcIso } from "@/lib/datetime";
 
 const PLATFORMS = ["instagram", "facebook", "telegram", "whatsapp", "all"];
 const GOALS = [
@@ -20,7 +21,7 @@ const Field = ({ label, htmlFor, required, error, children }: {
       {label} {required && <span className="text-brand-400">*</span>}
     </label>
     {children}
-    {error && <p className="text-xs text-red-400">{error}</p>}
+    {error && <p className="text-xs text-red-600">{error}</p>}
   </div>
 );
 
@@ -100,6 +101,8 @@ export default function NewCampaignPage() {
         offer: payload.offer.trim(),
         target_audience: payload.target_audience.trim(),
         brand_style: payload.brand_style?.trim() || undefined,
+        post_schedule: localInputToUtcIso(payload.post_schedule ?? ""),
+        click_url: payload.click_url?.trim() || undefined,
       };
       campaign = await api.campaigns.create(normalizedPayload);
       toast.success(`Campaign "${campaign.name}" created!`);
@@ -275,6 +278,14 @@ export default function NewCampaignPage() {
               </p>
             </Field>
           </div>
+          <Field label="Campaign link" htmlFor="campaign-link">
+            <input id="campaign-link" type="url" className="input-dark" placeholder="https://"
+              value={form.click_url ?? ""} onChange={(e) => set("click_url", e.target.value)} />
+          </Field>
+          <Field label="Schedule (your local time)" htmlFor="campaign-schedule">
+            <input id="campaign-schedule" type="datetime-local" className="input-dark" min={localInputNow()}
+              value={form.post_schedule ?? ""} onChange={(e) => set("post_schedule", e.target.value)} />
+          </Field>
           <Field label="Poster &amp; Ad Copy Language" htmlFor="campaign-language">
             <select
               id="campaign-language"
@@ -295,18 +306,21 @@ export default function NewCampaignPage() {
           <div>
             <p className="text-sm font-semibold text-slate-800">Auto-run full AI pipeline</p>
             <p className="text-xs text-slate-500 mt-0.5">
-              Generate poster, ad copy, forecast, optimize and post automatically
+              Generate creative, forecast, and optimize. Live automation sends approved creative.
             </p>
           </div>
           <button
             type="button"
+            role="switch"
+            aria-label="Auto-run full AI pipeline"
+            aria-checked={autoRun}
             onClick={() => setAutoRun(!autoRun)}
             className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${
               autoRun ? "bg-brand-500" : "bg-surface-border"
             }`}
           >
             <span
-              className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+              className={`inline-block h-4 w-4 transform rounded-full bg-panel transition-transform ${
                 autoRun ? "translate-x-6" : "translate-x-1"
               }`}
             />
@@ -316,7 +330,7 @@ export default function NewCampaignPage() {
         <button
           type="submit"
           disabled={loading}
-          className="btn-brand w-full py-3 rounded-xl font-semibold text-base flex items-center justify-center gap-2"
+          className="btn-brand w-full py-3 rounded-lg font-semibold text-base flex items-center justify-center gap-2"
         >
           {loading ? (
             <><Loader2 size={18} className="animate-spin" /> Launching…</>

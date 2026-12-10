@@ -19,7 +19,7 @@ _MODEL_NAMES = {
     "qwen_llm": "Qwen2.5-3B-Instruct",
     "qwen_vl": "Qwen2.5-VL-3B-Instruct",
     "sdxl": "Stable Diffusion XL",
-    "distilbert": "DistilBERT SST-2",
+    "distilbert": "XLM-RoBERTa Sentiment (multilingual)",
     "xgboost": "XGBoost",
     "lstm": "PyTorch LSTM",
 }

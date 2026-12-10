@@ -1,11 +1,14 @@
 "use client";
 
-import { parseApiDate } from "@/lib/datetime";
+import { postTimeLabel } from "@/lib/datetime";
 import { useEffect, useState } from "react";
 import toast from "react-hot-toast";
 import { Loader2, Send, Activity, RefreshCw, BarChart3, AlertTriangle } from "lucide-react";
 import { api, Campaign, IntegrationStatus, SocialPost } from "@/lib/api";
 import { DuplicateRiskDialog } from "@/components/posting/DuplicateRiskDialog";
+import { PublishReviewDialog } from "@/components/posting/PublishReviewDialog";
+import { HumanReviewNotice } from "@/components/ui/HumanReviewNotice";
+import { humanReview } from "@/lib/humanReview";
 import { retryWithAcknowledgement } from "@/lib/retryFlow";
 
 export default function PostingStudioPage() {
@@ -17,15 +20,23 @@ export default function PostingStudioPage() {
   const [health, setHealth] = useState<Record<string, IntegrationStatus> | null>(null);
   const [retrying, setRetrying] = useState<Set<string>>(new Set());
   const [confirming, setConfirming] = useState(false);
+  const [campaignsError, setCampaignsError] = useState<string | null>(null);
+  const [postsError, setPostsError] = useState<string | null>(null);
+  const [healthError, setHealthError] = useState(false);
+  const [kitLanguage, setKitLanguage] = useState<string>("");
+  const [review, setReview] = useState<{ post: SocialPost; resolve: (ok: boolean) => void } | null>(null);
   const [risk, setRisk] = useState<{ post: SocialPost; detail: string; resolve: (ok: boolean) => void } | null>(null);
 
   useEffect(() => {
     api.campaigns.list().then((res) => {
       setCampaigns(res);
       if (res.length > 0) setSelectedCampaign(res[0].id);
-    }).catch(() => {});
+    }).catch((err: unknown) => {
+      setCampaignsError(err instanceof Error ? err.message : "Failed to load campaigns");
+      toast.error("Failed to load campaigns");
+    });
 
-    api.posting.integrationsStatus().then(setHealth).catch(() => {});
+    api.posting.integrationsStatus().then(setHealth).catch(() => setHealthError(true));
   }, []);
 
   const handleSyncMetrics = async () => {
@@ -51,17 +62,37 @@ export default function PostingStudioPage() {
 
   useEffect(() => {
     if (!selectedCampaign) return;
+    setKitLanguage("");
+    api.brandKit.get(selectedCampaign).then((kit) => setKitLanguage(kit.language ?? "")).catch(() => setKitLanguage(""));
+  }, [selectedCampaign]);
+
+  useEffect(() => {
+    if (!selectedCampaign) return;
     setLoading(true);
+    setPostsError(null);
     api.posting.getBycampaign(selectedCampaign)
       .then(setPosts)
-      .catch(() => toast.error("Failed to load posts"))
+      .catch((err: unknown) => {
+        // Do not keep showing the previous campaign's posts under this campaign's name.
+        setPosts([]);
+        setPostsError(err instanceof Error ? err.message : "Failed to load posts");
+        toast.error("Failed to load posts");
+      })
       .finally(() => setLoading(false));
   }, [selectedCampaign]);
+
+  const reviewLanguage = humanReview({ language: kitLanguage });
 
   const handleRetry = async (post: SocialPost) => {
     if (retrying.has(post.id)) return; // a double click must not send two requests
     setRetrying((prev) => new Set(prev).add(post.id));
     try {
+      // Non-English AI copy needs an explicit human-review acknowledgement before it is sent again.
+      if (reviewLanguage.needed) {
+        const ok = await new Promise<boolean>((resolve) => setReview({ post, resolve }));
+        setReview(null);
+        if (!ok) return;
+      }
       const outcome = await retryWithAcknowledgement(
         api.posting.retry,
         post.id,
@@ -90,6 +121,15 @@ export default function PostingStudioPage() {
 
   return (
     <div className="space-y-8">
+      {review && (
+        <PublishReviewDialog
+          platform={review.post.platform}
+          language={reviewLanguage.language}
+          pending={false}
+          onConfirm={() => review.resolve(true)}
+          onCancel={() => review.resolve(false)}
+        />
+      )}
       {risk && (
         <DuplicateRiskDialog
           platform={risk.post.platform}
@@ -113,7 +153,7 @@ export default function PostingStudioPage() {
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <div className="lg:col-span-2 space-y-4">
-          <div className="bg-white border border-slate-200 rounded-2xl p-6 animate-fade-in-up">
+          <div className="bg-panel border border-slate-200 rounded-2xl p-6 animate-fade-in-up">
             <label htmlFor="posting-campaign" className="text-xs font-semibold text-slate-500 uppercase tracking-wide">
               Select Campaign
             </label>
@@ -124,12 +164,12 @@ export default function PostingStudioPage() {
               value={selectedCampaign}
               onChange={(e) => setSelectedCampaign(e.target.value)}
             >
-              {campaigns.length === 0 && <option value="">No campaigns available</option>}
+              {campaigns.length === 0 && <option value="">{campaignsError ? "Could not load campaigns" : "No campaigns available"}</option>}
               {campaigns.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
             </select>
           </div>
 
-          <div className="bg-white border border-slate-200 rounded-2xl p-6 animate-fade-in-up delay-100">
+          <div className="bg-panel border border-slate-200 rounded-2xl p-6 animate-fade-in-up delay-100">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between mb-4 gap-4">
               <h2 className="text-base font-semibold text-slate-800">Post Timeline</h2>
               <button
@@ -141,8 +181,13 @@ export default function PostingStudioPage() {
                 Sync Engagement Metrics
               </button>
             </div>
+            <HumanReviewNotice language={kitLanguage} className="mb-4" />
             {loading ? (
               <div className="flex justify-center p-12"><Loader2 className="animate-spin text-blue-500" /></div>
+            ) : campaignsError || postsError ? (
+              <div role="alert" className="p-6 border border-rose-200 bg-rose-50 rounded-xl text-sm text-rose-700">
+                {campaignsError ? "Could not load campaigns" : "Could not load posts"}: {campaignsError || postsError}
+              </div>
             ) : posts.length === 0 ? (
               <div className="p-12 border-2 border-dashed border-slate-200 rounded-xl flex flex-col items-center justify-center text-slate-500 text-sm gap-3">
                 <Send size={24} className="text-slate-300" />
@@ -160,7 +205,7 @@ export default function PostingStudioPage() {
                           {p.is_mock && <span className="px-1.5 py-0.5 rounded text-[10px] bg-blue-50 text-blue-600 border border-blue-200 font-semibold">Mock</span>}
                         </div>
                         <p className="text-xs text-slate-500 mt-0.5">
-                          {parseApiDate(p.created_at).toLocaleString()}
+                          {postTimeLabel(p)}
                         </p>
                         {p.error_message && (
                           <div className="flex gap-1.5 mt-2 bg-rose-50 text-rose-700 px-3 py-2 rounded-lg text-xs border border-rose-100">
@@ -171,7 +216,7 @@ export default function PostingStudioPage() {
                       </div>
                     </div>
                     {p.status === "failed" && (
-                      <button onClick={() => handleRetry(p)} disabled={retrying.has(p.id)} aria-label={`Retry ${p.platform} post`} className="p-2 rounded-lg disabled:opacity-50 bg-white border border-slate-200 hover:bg-slate-50 hover:border-slate-300 transition-colors text-slate-500 flex-shrink-0 shadow-sm">
+                      <button onClick={() => handleRetry(p)} disabled={retrying.has(p.id)} aria-label={`Retry ${p.platform} post`} className="p-2 rounded-lg disabled:opacity-50 bg-panel border border-slate-200 hover:bg-slate-50 hover:border-slate-300 transition-colors text-slate-500 flex-shrink-0 shadow-sm">
                         <RefreshCw size={14} />
                       </button>
                     )}
@@ -183,11 +228,15 @@ export default function PostingStudioPage() {
         </div>
 
         <div className="space-y-4 animate-fade-in-up delay-150">
-          <div className="bg-white border border-slate-200 rounded-2xl p-6">
+          <div className="bg-panel border border-slate-200 rounded-2xl p-6">
             <h2 className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-5 flex items-center gap-2">
               <Activity size={15} /> API Health Status
             </h2>
-            {!health ? (
+            {healthError ? (
+              <p role="alert" className="text-sm text-rose-700 bg-rose-50 border border-rose-200 rounded-xl p-3.5">
+                Platform status could not be loaded.
+              </p>
+            ) : !health ? (
               <div className="flex justify-center p-8"><Loader2 className="animate-spin text-slate-400" /></div>
             ) : (
               <div className="space-y-2.5">

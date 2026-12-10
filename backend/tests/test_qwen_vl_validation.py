@@ -78,28 +78,29 @@ def test_missing_text_lists_default_to_empty():
 
 
 class _Replies:
-    """generate(sampled) double that records every call."""
+    """generate(attempt, deadline) double that records every call; a reply may be (text, stop_reason)."""
 
     def __init__(self, *replies):
         self.replies = list(replies)
         self.calls = []
 
-    def __call__(self, sampled):
-        self.calls.append(sampled)
-        return self.replies[len(self.calls) - 1]
+    def __call__(self, attempt, deadline):
+        self.calls.append(attempt)
+        reply = self.replies[len(self.calls) - 1]
+        return reply if isinstance(reply, tuple) else (reply, None)
 
 
 def test_valid_first_answer_needs_no_retry():
     gen = _Replies(json.dumps(GOOD))
     result = qvl.evaluate_with_retry(gen)
-    assert gen.calls == [False]
+    assert gen.calls == [1]
     assert "fallback" not in result
 
 
-def test_one_bounded_retry_with_different_sampling_can_recover():
+def test_one_bounded_retry_can_recover():
     gen = _Replies("!" * 200, json.dumps(GOOD))
     result = qvl.evaluate_with_retry(gen)
-    assert gen.calls == [False, True], "retry must change the decoding, not repeat the greedy pass"
+    assert gen.calls == [1, 2], "the retry is told it is attempt 2 so it can use different settings"
     assert result["overall_score"] == 71.5 and "fallback" not in result
 
 
@@ -108,7 +109,7 @@ def test_two_failures_end_in_an_explicit_unscored_result_after_exactly_two_attem
     result = qvl.evaluate_with_retry(gen)
     assert len(gen.calls) == 2, "at most one retry"
     assert result["fallback"] is True and result["unscored"] is True
-    assert result["overall_score"] == 0
+    assert result["overall_score"] == 0 and result["reason"] == "invalid_output"
     assert result is not qvl._FALLBACK_EVAL  # a copy
 
 

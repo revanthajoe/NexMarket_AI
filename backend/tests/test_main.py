@@ -759,6 +759,10 @@ async def test_live_pipeline_only_targets_configured_platforms(client, monkeypat
     from app.services.posting.adapters import MockAdapter
 
     monkeypatch.setattr(settings, "SOCIAL_MODE", "live")
+    # This test is about which platforms the pipeline targets, not the live gate: open both
+    # server-side switches for this test only (the gate has its own tests in test_live_gate.py).
+    monkeypatch.setattr(settings, "LIVE_PUBLISHING_ENABLED", True)
+    monkeypatch.setattr(settings, "AUTO_PUBLISH_LIVE", True)
     monkeypatch.setattr(settings, "TELEGRAM_BOT_TOKEN", "test-token")
     monkeypatch.setattr(settings, "TELEGRAM_CHAT_ID", "test-chat")
     monkeypatch.setattr(settings, "META_ACCESS_TOKEN", "")
@@ -768,6 +772,11 @@ async def test_live_pipeline_only_targets_configured_platforms(client, monkeypat
     monkeypatch.setattr(settings, "WHATSAPP_PHONE_NUMBER_ID", "")
     monkeypatch.setattr(settings, "WHATSAPP_RECIPIENT", "")
     monkeypatch.setattr(ps, "_get_adapter", lambda platform: MockAdapter(platform))
+
+    async def approved(*_):
+        return True
+
+    monkeypatch.setattr(ps, "creative_is_approved", approved)
 
     cr = await client.post("/api/v1/campaigns/", json=CAMPAIGN_PAYLOAD)
     campaign_id = cr.json()["id"]
@@ -798,11 +807,11 @@ async def test_n8n_status_missing_campaign(client):
 
 
 @pytest.mark.asyncio
-async def test_n8n_status_self_heals_stale_generating(client):
-    """A campaign left in 'generating' with no update in 20+ minutes is orphaned
-    (the pipeline's background task died — e.g. the dev server restarted mid-run)
-    rather than merely slow. Nothing else will ever revive it, so the status
-    endpoint itself must mark it failed instead of letting a poller spin forever."""
+async def test_n8n_status_never_fails_a_campaign_by_elapsed_time(client):
+    """Contract change: the status endpoint used to mark a campaign failed after 20
+    minutes in 'generating'. A healthy GPU evaluation can outlast that, so polling is
+    now read-only; failure comes from the run itself or from recovery
+    (see test_pipeline_status.py)."""
     from datetime import datetime, timedelta
 
     from app.db.session import AsyncSessionLocal
@@ -819,7 +828,7 @@ async def test_n8n_status_self_heals_stale_generating(client):
 
     s = await client.get(f"/api/v1/n8n/status/{cid}")
     assert s.status_code == 200
-    assert s.json()["status"] == "failed"
+    assert s.json()["status"] == "generating"
 
 
 # ── Poster Generation ────────────────────────────────────────────────────────
@@ -1020,7 +1029,8 @@ async def test_optimization_actual_reward_updates_bandit_and_links_event(client,
 
     calls = []
 
-    async def record_result(platform_name: str, clicked: bool, **kwargs):
+    async def record_result(platform_name: str, clicked: bool, *, db, **kwargs):
+        assert db.in_transaction()
         calls.append((platform_name, clicked, kwargs))
 
     monkeypatch.setattr(optimization_endpoint.campaign_optimizer, "record_result", record_result)
@@ -1037,6 +1047,8 @@ async def test_optimization_actual_reward_updates_bandit_and_links_event(client,
         {
             "campaign_goal": "brand_awareness",
             "target_audience": "remote workers and students",
+            "clicks": 3,
+            "impressions": 0,
         },
     )]
 

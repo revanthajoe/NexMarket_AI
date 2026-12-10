@@ -44,13 +44,17 @@ export default function AnalyticsPage() {
   const [syncing, setSyncing] = useState(false);
   const [platforms, setPlatforms] = useState<PlatformBreakdown[] | null>(null);
   const [tracking, setTracking] = useState<TrackingStatus | null>(null);
+  const [campaignsError, setCampaignsError] = useState<string | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
 
   useEffect(() => {
     api.campaigns.list().then((res) => {
       setCampaigns(res);
       if (res.length > 0) setForecastCampaign(res[0].id);
-    }).catch(() => {});
+    }).catch((err: unknown) => {
+      setCampaignsError(err instanceof Error ? err.message : "Failed to load campaigns");
+      toast.error("Failed to load campaigns");
+    });
   }, []);
 
   useEffect(() => {
@@ -62,9 +66,9 @@ export default function AnalyticsPage() {
     setForecastActualCount(0);
     api.analytics.trackingStatus(forecastCampaign).then((status) => {
       if (cancelled) return;
-      const count = status.actual_event_count || 0;
+      const count = status.forecast_days ?? 0;
       setForecastActualCount(count);
-      setForecastState(count < 14 ? `Insufficient ACTUAL history — ${count}/14 observations.` : null);
+      setForecastState(count < 14 ? `Insufficient ACTUAL history — ${count}/14 days.` : null);
     }).catch(() => {
       if (!cancelled) {
         setForecastActualCount(0);
@@ -95,7 +99,7 @@ export default function AnalyticsPage() {
       setForecast(null);
       const message = err instanceof Error ? err.message : "";
       setForecastState(message.includes("Insufficient ACTUAL history")
-        ? "Insufficient ACTUAL history — 14 observations required."
+        ? "Insufficient ACTUAL history — 14 distinct days required."
         : "UNAVAILABLE: LSTM forecast model is unavailable");
       toast.error(message || "Failed to generate forecast");
     } finally {
@@ -145,7 +149,7 @@ export default function AnalyticsPage() {
       <DashboardStats />
 
       {/* Tracking controls */}
-      <div className="bg-white border border-slate-200 rounded-2xl p-5 flex flex-wrap items-end gap-4">
+      <div className="bg-panel border border-slate-200 rounded-2xl p-5 flex flex-wrap items-end gap-4">
         <div className="flex-1 min-w-[220px]">
           <label htmlFor="analytics-scope" className="text-xs font-semibold text-slate-500 uppercase tracking-wide">
             Scope
@@ -184,7 +188,7 @@ export default function AnalyticsPage() {
         <button
           onClick={syncEngagement}
           disabled={syncing || campaigns.length === 0}
-          className="btn-brand px-5 py-2.5 rounded-xl font-semibold flex items-center gap-2 disabled:opacity-50"
+          className="btn-brand px-5 py-2.5 rounded-lg font-semibold flex items-center gap-2 disabled:opacity-50"
         >
           {syncing ? <Loader2 size={15} className="animate-spin" /> : <RefreshCw size={15} />}
           Sync Engagement
@@ -220,7 +224,7 @@ export default function AnalyticsPage() {
       {/* Charts row */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* Engagement over time */}
-        <div className="bg-white border border-slate-200 rounded-2xl p-6 flex flex-col">
+        <div className="bg-panel border border-slate-200 rounded-2xl p-6 flex flex-col">
           <div className="mb-4">
             <h2 className="text-base font-semibold text-slate-800">Engagement Over Time</h2>
             <p className="text-xs text-slate-500 mt-0.5">Daily likes and reach · last {days} days · {scopeName}</p>
@@ -231,7 +235,7 @@ export default function AnalyticsPage() {
         </div>
 
         {/* LSTM Forecast */}
-        <div className="bg-white border border-slate-200 rounded-2xl p-6">
+        <div className="bg-panel border border-slate-200 rounded-2xl p-6">
           <div className="flex items-center justify-between mb-4">
             <div>
               <h2 className="text-base font-semibold text-slate-800">LSTM Campaign Forecast</h2>
@@ -248,14 +252,14 @@ export default function AnalyticsPage() {
               value={forecastCampaign}
               onChange={(e) => setForecastCampaign(e.target.value)}
             >
-              {campaigns.length === 0 ? <option value="">No campaigns available</option> : null}
+              {campaigns.length === 0 ? <option value="">{campaignsError ? "Could not load campaigns" : "No campaigns available"}</option> : null}
               {campaigns.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
             </select>
             <button
               onClick={runForecast}
               disabled={loading || !forecastCampaign || forecastActualCount < 14}
-              title={forecastActualCount < 14 ? "Forecasting requires 14 actual observations" : "Run forecast"}
-              className="btn-brand px-4 py-2 rounded-xl font-semibold flex items-center gap-2 whitespace-nowrap"
+              title={forecastActualCount < 14 ? "Forecasting requires 14 days of actual data" : "Run forecast"}
+              className="btn-ai px-4 py-2 rounded-lg font-semibold flex items-center gap-2 whitespace-nowrap"
             >
               {loading ? <Loader2 size={14} className="animate-spin" /> : <TrendingUp size={14} />}
               Run Forecast
@@ -279,14 +283,14 @@ export default function AnalyticsPage() {
                             border-2 border-dashed border-slate-200 rounded-xl">
               <TrendingUp size={24} className="text-slate-300 mb-2" />
               <p>{forecastState || "WAITING: select a campaign and run forecast"}</p>
-              <p className="text-xs text-slate-300 mt-1">Requires ≥14 ACTUAL observations</p>
+              <p className="text-xs text-slate-300 mt-1">Requires 14 distinct days of actual data</p>
             </div>
           )}
         </div>
       </div>
 
       {/* Platform breakdown table */}
-      <div className="bg-white border border-slate-200 rounded-2xl p-6">
+      <div className="bg-panel border border-slate-200 rounded-2xl p-6">
         <h2 className="text-base font-semibold text-slate-800 mb-1">Performance by Platform</h2>
         <p className="text-xs text-slate-500 mb-5">
           Totals over the last {days} days · CTR computed from summed clicks and impressions
@@ -309,6 +313,7 @@ export default function AnalyticsPage() {
                   <th className="text-right font-semibold py-2.5 px-3">Impressions</th>
                   <th className="text-right font-semibold py-2.5 px-3">Reach</th>
                   <th className="text-right font-semibold py-2.5 px-3">Clicks</th>
+                  <th className="text-right font-semibold py-2.5 px-3">Tracked clicks</th>
                   <th className="text-right font-semibold py-2.5 px-3">CTR</th>
                   <th className="text-right font-semibold py-2.5 px-3">Engagement</th>
                   <th className="text-right font-semibold py-2.5 pl-3">Synced</th>
@@ -325,11 +330,12 @@ export default function AnalyticsPage() {
                         </span>
                       )}
                     </td>
-                    <td className="py-3 px-3 text-right text-slate-600">{p.impressions.toLocaleString()}</td>
-                    <td className="py-3 px-3 text-right text-slate-600">{p.reach.toLocaleString()}</td>
-                    <td className="py-3 px-3 text-right text-slate-600">{p.clicks.toLocaleString()}</td>
-                    <td className="py-3 px-3 text-right text-blue-600 font-medium">{(p.ctr * 100).toFixed(2)}%</td>
-                    <td className="py-3 px-3 text-right text-slate-600">{(p.engagement_rate * 100).toFixed(2)}%</td>
+                    <td className="py-3 px-3 text-right text-slate-600">{p.impressions?.toLocaleString() ?? "—"}</td>
+                    <td className="py-3 px-3 text-right text-slate-600">{p.reach?.toLocaleString() ?? "—"}</td>
+                    <td className="py-3 px-3 text-right text-slate-600">{p.clicks?.toLocaleString() ?? "—"}</td>
+                    <td className="py-3 px-3 text-right text-slate-600">{(p.tracked_clicks ?? 0).toLocaleString()}</td>
+                    <td className="py-3 px-3 text-right text-blue-600 font-medium">{p.ctr == null ? "—" : `${(p.ctr * 100).toFixed(2)}%`}</td>
+                    <td className="py-3 px-3 text-right text-slate-600">{p.engagement_rate == null ? "—" : `${(p.engagement_rate * 100).toFixed(2)}%`}</td>
                     <td className="py-3 pl-3 text-right text-slate-400 text-xs">{formatWhen(p.last_synced_at)}</td>
                   </tr>
                 ))}

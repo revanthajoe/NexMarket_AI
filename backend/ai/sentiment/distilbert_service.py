@@ -1,7 +1,9 @@
 """
 ai/sentiment/distilbert_service.py
 ────────────────────────────────────
-DistilBERT SST-2 — Sentiment classification service.
+Multilingual 3-class sentiment (cardiffnlp/twitter-xlm-roberta-base-sentiment). The module and
+class keep their historical DistilBERT names because the model key "distilbert" is the routing key
+stored with past results.
 
 Lightweight model — no 4-bit quantization needed.
 Runs pipeline-style: load pipeline → run → unload.
@@ -77,7 +79,7 @@ class DistilBERTService(BaseModelService):
             "negative_score": float,
             "neutral_score":  float,
             "confidence":     float,
-            "model_used":     "distilbert" | "keyword-fallback",
+            "model_used":     "xlm-roberta-sentiment" | "keyword-fallback",
             "fallback":       bool,   # True when the keyword guess was used
           }
         """
@@ -94,26 +96,23 @@ class DistilBERTService(BaseModelService):
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
 
+MODEL_USED = "xlm-roberta-sentiment"
+
+
 def _normalize(text: str, result: list) -> dict:
-    """Convert HuggingFace output to our standard schema."""
+    """Convert the model's three class scores to our schema; the label is the top class."""
     scores: dict[str, float] = {}
     for item in result:
         label = item["label"].lower()
-        scores[label] = item["score"]
+        # Some checkpoints expose LABEL_0/1/2 (negative/neutral/positive) instead of names.
+        label = {"label_0": "negative", "label_1": "neutral", "label_2": "positive"}.get(label, label)
+        scores[label] = float(item["score"])
 
     pos = scores.get("positive", scores.get("pos", 0.0))
     neg = scores.get("negative", scores.get("neg", 0.0))
-    neu = max(0.0, 1.0 - pos - neg)
-
-    if pos >= neg and pos > 0.55:
-        label = "positive"
-        conf  = pos
-    elif neg > pos and neg > 0.55:
-        label = "negative"
-        conf  = neg
-    else:
-        label = "neutral"
-        conf  = neu
+    # A real neutral class now; the old binary model had none and neutral was "1 - pos - neg".
+    neu = scores.get("neutral", max(0.0, 1.0 - pos - neg))
+    label, conf = max((("positive", pos), ("negative", neg), ("neutral", neu)), key=lambda kv: kv[1])
 
     return {
         "text":            text,
@@ -122,7 +121,7 @@ def _normalize(text: str, result: list) -> dict:
         "negative_score":  round(neg, 4),
         "neutral_score":   round(neu, 4),
         "confidence":      round(conf, 4),
-        "model_used":      "distilbert",
+        "model_used":      MODEL_USED,
         "fallback":        False,
     }
 

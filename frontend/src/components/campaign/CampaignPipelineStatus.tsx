@@ -12,48 +12,48 @@ export type PipelineStage = {
 };
 
 const STATE_STYLES = {
-  complete:    { dot: "bg-emerald-500", text: "text-slate-800 dark:text-slate-200" },
-  active:      { dot: "bg-blue-500",    text: "text-blue-700 dark:text-blue-400 font-semibold" },
-  pending:     { dot: "bg-slate-200 dark:bg-slate-700",   text: "text-slate-500 dark:text-slate-400" },
-  failed:      { dot: "bg-rose-500",    text: "text-rose-700 dark:text-rose-400 font-semibold" },
-  unavailable: { dot: "bg-slate-100 dark:bg-slate-800",   text: "text-slate-400 dark:text-slate-500" },
+  complete:    { dot: "bg-success", text: "text-ink" },
+  active:      { dot: "bg-primary", text: "text-primary-text font-semibold" },
+  pending:     { dot: "bg-line", text: "text-ink-muted" },
+  failed:      { dot: "bg-danger", text: "text-danger-text font-semibold" },
+  unavailable: { dot: "bg-canvas-muted", text: "text-ink-muted/70" },
 };
 
 function StageIcon({ state }: { state: PipelineStageState }) {
   if (state === "complete") {
     return (
-      <div className="w-5 h-5 rounded-full bg-emerald-500 flex items-center justify-center relative z-10 ring-4 ring-white dark:ring-slate-900 shadow-sm">
+      <div className="w-5 h-5 rounded-full bg-success flex items-center justify-center relative z-10 ring-4 ring-panel">
         <Check size={10} className="text-white" strokeWidth={3} />
       </div>
     );
   }
   if (state === "active") {
     return (
-      <div className="w-5 h-5 rounded-full bg-blue-500 flex items-center justify-center relative z-10 ring-4 ring-white dark:ring-slate-900 shadow-sm">
-        <div className="w-2 h-2 rounded-full bg-white animate-pulse" />
+      <div className="w-5 h-5 rounded-full bg-primary flex items-center justify-center relative z-10 ring-4 ring-panel">
+        <div className="w-2 h-2 rounded-full bg-panel animate-pulse" />
       </div>
     );
   }
   if (state === "failed") {
     return (
-      <div className="w-5 h-5 rounded-full bg-rose-500 flex items-center justify-center relative z-10 ring-4 ring-white dark:ring-slate-900 shadow-sm">
+      <div className="w-5 h-5 rounded-full bg-danger flex items-center justify-center relative z-10 ring-4 ring-panel">
         <CircleAlert size={10} className="text-white" />
       </div>
     );
   }
   return (
     <div className={clsx(
-      "w-5 h-5 rounded-full flex items-center justify-center relative z-10 ring-4 ring-white dark:ring-slate-900",
-      state === "pending" ? "bg-slate-200 dark:bg-slate-700" : "bg-slate-100 dark:bg-slate-800"
+      "w-5 h-5 rounded-full flex items-center justify-center relative z-10 ring-4 ring-panel",
+      state === "pending" ? "bg-line" : "bg-canvas-muted"
     )}>
-      <div className="w-1.5 h-1.5 rounded-full bg-white dark:bg-slate-400" />
+      <div className="w-1.5 h-1.5 rounded-full bg-panel" />
     </div>
   );
 }
 
 export function CampaignPipelineStatus({ stages }: { stages: PipelineStage[] }) {
   return (
-    <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-4 shadow-sm w-full overflow-x-auto">
+    <div className="card p-4 w-full overflow-x-auto">
       <div className="flex items-start min-w-max px-2 py-1">
         {stages.map((stage, idx) => {
           const isLast = idx === stages.length - 1;
@@ -74,7 +74,7 @@ export function CampaignPipelineStatus({ stages }: { stages: PipelineStage[] }) 
                     {stage.label}
                   </span>
                   {stage.note && (
-                    <span className="block text-[9px] text-slate-400 dark:text-slate-500 mt-0.5 leading-tight">
+                    <span className="block text-[9px] text-ink-muted mt-0.5 leading-tight">
                       {stage.note}
                     </span>
                   )}
@@ -87,8 +87,8 @@ export function CampaignPipelineStatus({ stages }: { stages: PipelineStage[] }) 
                   <div className={clsx(
                     "w-full h-0.5 rounded-full transition-colors",
                     stage.state === "complete" 
-                      ? "bg-emerald-500" 
-                      : "bg-slate-200 dark:bg-slate-700"
+                      ? "bg-success" 
+                      : "bg-line"
                   )} />
                 </div>
               )}

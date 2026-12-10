@@ -15,16 +15,16 @@ export type Provenance =
   | "UNAVAILABLE";
 
 const styles: Record<Provenance, string> = {
-  ACTUAL: "bg-emerald-50 text-emerald-700 border-emerald-200",
-  SIMULATED: "bg-sky-50 text-sky-700 border-sky-200",
-  PREDICTED: "bg-blue-50 text-blue-700 border-blue-200",
-  FORECAST: "bg-amber-50 text-amber-700 border-amber-200",
-  RECOMMENDATION: "bg-yellow-50 text-yellow-800 border-yellow-200",
-  FALLBACK: "bg-rose-50 text-rose-700 border-rose-200",
-  UNKNOWN: "bg-slate-100 text-slate-600 border-slate-200",
-  PENDING: "bg-yellow-50 text-yellow-800 border-yellow-200",
-  WAITING: "bg-yellow-50 text-yellow-800 border-yellow-200",
-  UNAVAILABLE: "bg-slate-100 text-slate-600 border-slate-200",
+  ACTUAL: "badge-posted",
+  SIMULATED: "badge-mock",
+  PREDICTED: "badge-ai",
+  FORECAST: "badge-ai",
+  RECOMMENDATION: "badge-ai",
+  FALLBACK: "badge-failed",
+  UNKNOWN: "bg-canvas-muted text-ink-muted border-line",
+  PENDING: "badge-pending",
+  WAITING: "badge-pending",
+  UNAVAILABLE: "bg-canvas-muted text-ink-muted border-line",
 };
 
 export function ProvenanceBadge({

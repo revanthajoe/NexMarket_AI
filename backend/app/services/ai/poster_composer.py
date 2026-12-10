@@ -124,7 +124,7 @@ class PosterComposer:
         vendored Tamil face — an uploaded Latin-only TTF would render Tamil as
         tofu, which is exactly the bug this replaced.
         """
-        if text_shaper.has_tamil(text):
+        if text_shaper.needs_script_font(text):
             return text_shaper.font_for_text(text, bold=bold)
         custom = self.font_bold_path if bold else self.font_reg_path
         return custom or text_shaper.font_for_text(text, bold=bold)
