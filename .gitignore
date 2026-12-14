@@ -64,6 +64,7 @@ data/
 backend/assets/brand_kits/*
 backend/assets/posters/*
 assets/posters/
+poster_creative_assets/
 backend/ml/lora/
 backend/ml/lstm/*.pt
 backend/ml/lstm/*.npz

@@ -110,3 +110,11 @@ actual n8n workflow graph.
 | Method | Path | Notes |
 |---|---|---|
 | GET | `/health` | Liveness + current provider settings (`social_mode`, `llm_provider`, `image_provider`) |
+
+### Poster formats and revisions
+
+POST /posters/generate accepts optional platform, format, and copy fields. Omit platform to use the campaign platform and omit format (or send null) to use the existing platform default. Explicit exports are story (540×960), square (600×600), and landscape (640×360). The local renderer generates matching background aspect ratios and exports the exact requested PNG dimensions. Unsupported format or platform values return HTTP 422.
+
+The copy object accepts headline, subheadline, offer, supporting_message, and cta. POST /posters/{id}/regenerate accepts those fields directly, plus layout, visual_style, and background. Omitted fields preserve the saved value. Send an empty string to clear a subheadline or supporting message. Copy and layout edits reuse the saved background. Visual style and background edits request new art. Revisions retain the original platform and format. A request without a body uses existing review feedback.
+
+When the copy cannot fit or a local revision requires an unavailable source asset, the API returns HTTP 422. Older posters use available saved copy and background, with current brand assets if they lack a snapshot. Back up the poster storage and its sibling poster_creative_assets directory together so revisions retain the original assets.

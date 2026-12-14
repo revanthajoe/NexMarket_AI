@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 import logging
 from typing import List
 
@@ -14,7 +15,8 @@ from app.core.config import settings
 from app.core.security import require_app_api_key, require_app_or_n8n_access
 from app.db.session import get_db
 from app.models.models import Campaign, ModelVersion, Poster, PosterEvaluation, PosterFeedback
-from app.schemas.schemas import PosterEvaluationRead, PosterFeedbackCreate, PosterFeedbackRead, PosterGenerateRequest, PosterRead
+from app.schemas.schemas import PosterEvaluationRead, PosterFeedbackCreate, PosterFeedbackRead, PosterGenerateRequest, PosterRead, PosterRevisionRequest
+from app.services.ai.brochure_composer import PosterLayoutError
 from app.services.ai.evaluation_store import persist_generator_evaluation
 from app.services.ai.poster_evaluator import poster_evaluator
 from app.services.ai.poster_generator import poster_generator
@@ -64,7 +66,7 @@ async def generate_posters(
         target_audience=campaign.target_audience,
         campaign_goal=campaign.campaign_goal,
         brand_style=payload.style_override or campaign.brand_style,
-        platform=campaign.preferred_platform or "instagram",
+        platform=payload.platform or campaign.preferred_platform or "instagram",
         campaign_id=campaign.id,
     )
     await db.commit()
@@ -82,6 +84,8 @@ async def generate_posters(
                 variation=i,
                 seed=(payload.seed + i) if payload.seed is not None else None,
                 language=payload.language,
+                **({"format_preset": payload.format} if payload.format else {}),
+                **({"copy_changes": payload.copy_overrides.model_dump(exclude_none=True)} if payload.copy_overrides else {}),
                 sdxl_model_version_id=sdxl_model_version_id,
                 sdxl_lora_path=sdxl_lora_path,
             )
@@ -121,6 +125,8 @@ async def generate_posters(
             if results:
                 break           # keep what was already generated and committed
             raise
+        except PosterLayoutError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         except Exception as exc:
             logger.error(
                 "poster_generate_error campaign_id=%s variation=%d error=%s",
@@ -249,6 +255,7 @@ async def add_feedback(
 @router.post("/{poster_id}/regenerate", response_model=PosterRead)
 async def regenerate_poster(
     poster_id: str,
+    payload: PosterRevisionRequest | None = None,
     db: AsyncSession = Depends(get_db),
     _: None = Depends(require_app_api_key),
 ):
@@ -277,7 +284,13 @@ async def regenerate_poster(
         if item.feedback_text:
             weaknesses.append(item.feedback_text)
 
-    improvement_instruction = derive_improvement_instructions(weaknesses=weaknesses, suggestions=suggestions)
+    revision = payload.model_dump(exclude_none=True) if payload is not None else {}
+    if payload is not None and not revision:
+        raise HTTPException(status_code=422, detail="Provide at least one poster change.")
+    improvement_instruction = (
+        json.dumps(revision, ensure_ascii=False, sort_keys=True)
+        if revision else derive_improvement_instructions(weaknesses=weaknesses, suggestions=suggestions)
+    )
     if not improvement_instruction:
         raise HTTPException(status_code=400, detail="Insufficient feedback for regeneration")
 
@@ -285,28 +298,40 @@ async def regenerate_poster(
     if not campaign:
         raise HTTPException(status_code=404, detail="Campaign not found")
 
+    source_metadata = {
+        **(source.metadata_ or {}), "source_prompt": source.prompt_used,
+    }
+    brief = {
+        "campaign_name": campaign.name, "product_name": campaign.product_name,
+        "description": campaign.description, "offer": campaign.offer,
+        "target_audience": campaign.target_audience, "campaign_goal": campaign.campaign_goal,
+        "brand_style": campaign.brand_style,
+        **(source_metadata.get("campaign_brief") or {}),
+    }
     try:
         if settings.IMAGE_PROVIDER == "local":
             sdxl_model_version_id, sdxl_lora_path = await active_sdxl_runtime(db)
         else:
             sdxl_model_version_id, sdxl_lora_path = None, None
         gen = await poster_generator.generate(
-            campaign_name=campaign.name,
-            product_name=campaign.product_name,
-            description=campaign.description,
-            offer=campaign.offer,
-            target_audience=campaign.target_audience,
-            campaign_goal=campaign.campaign_goal,
-            brand_style=campaign.brand_style,
+            **brief,
             variation=source.variation_index,
-            platform=campaign.preferred_platform or "instagram",
+            platform=source_metadata.get("platform") or campaign.preferred_platform or "instagram",
             campaign_id=campaign.id,
-            language=(source.metadata_ or {}).get("language"),
+            language=source_metadata.get("language"),
+            format_preset=source_metadata.get("format_preset"),
+            copy_changes={key: value for key, value in revision.items()
+                          if key in {"headline", "subheadline", "offer", "supporting_message", "cta"}},
+            improvement_instruction=improvement_instruction,
+            revision=revision,
+            source_metadata=source_metadata,
             sdxl_model_version_id=sdxl_model_version_id,
             sdxl_lora_path=sdxl_lora_path,
         )
     except GpuBusyError:
         raise  # 503 + Retry-After via the global handler, not a 500
+    except PosterLayoutError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
         logger.error("poster_regenerate_error poster_id=%s error=%s", poster_id, exc, exc_info=True)
         raise HTTPException(status_code=500, detail="Poster regeneration failed. See server logs for details.")

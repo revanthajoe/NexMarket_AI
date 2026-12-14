@@ -7,6 +7,7 @@ import { useEffect, useState } from "react";
 import toast from "react-hot-toast";
 import { Loader2, Image as ImageIcon, Zap, Star } from "lucide-react";
 import { api, Campaign, Poster, PosterEvaluation } from "@/lib/api";
+import type { PosterCopyChanges, PosterFormatPreset, PosterPlatform, PosterRevision } from "@/lib/api";
 import { getPosterImageUrl, isMockPoster } from "@/lib/poster";
 import { LANGUAGES } from "@/lib/api";
 
@@ -67,8 +68,35 @@ function PosterImage({
   );
 }
 
+const COPY_FIELDS = [
+  ["headline", "Headline", 300],
+  ["subheadline", "Subheadline", 300],
+  ["offer", "Offer", 300],
+  ["supporting_message", "Supporting message", 300],
+  ["cta", "CTA", 120],
+] as const;
+
+function PosterCopyInputs({ values, onChange }: {
+  values: PosterCopyChanges;
+  onChange: (changes: PosterCopyChanges) => void;
+}) {
+  return COPY_FIELDS.map(([key, label, maxLength]) => (
+    <label key={key} className="block text-sm">
+      {label}
+      <input className="input-dark w-full" value={values[key] ?? ""}
+        maxLength={maxLength} onChange={(event) => onChange({ ...values, [key]: event.target.value })} />
+    </label>
+  ));
+}
+
 export default function PosterGalleryPage() {
   const [campaigns, setCampaigns] = useState<Campaign[]>([]);
+  const [platform, setPlatform] = useState<PosterPlatform | "">("");
+  const [format, setFormat] = useState<PosterFormatPreset | "">("");
+  const [draftCopy, setDraftCopy] = useState<PosterCopyChanges>({});
+  const [editingPoster, setEditingPoster] = useState<string | null>(null);
+  const [revision, setRevision] = useState<PosterRevision>({});
+  const [revising, setRevising] = useState(false);
   const [selectedCampaign, setSelectedCampaign] = useState<string>("");
   const [posters, setPosters] = useState<Poster[]>([]);
   const [loading, setLoading] = useState(false);
@@ -140,7 +168,10 @@ export default function PosterGalleryPage() {
     if (!selectedCampaign) return;
     setGenerating(true);
     try {
-      const newPosters = await api.posters.generate(selectedCampaign, 1, language);
+      const copy = Object.fromEntries(Object.entries(draftCopy).filter(([, value]) => value.trim()));
+      const newPosters = format || platform || Object.keys(copy).length
+        ? await api.posters.generate(selectedCampaign, 1, language, format || undefined, copy, platform || undefined)
+        : await api.posters.generate(selectedCampaign, 1, language);
       setPosters((prev) => [...newPosters, ...prev]);
       toast.success("Poster generated successfully");
     } catch (err: unknown) {
@@ -189,7 +220,11 @@ export default function PosterGalleryPage() {
               name="poster-campaign"
               className="input-dark w-full min-w-0"
               value={selectedCampaign}
-              onChange={(e) => setSelectedCampaign(e.target.value)}
+              onChange={(e) => {
+                setSelectedCampaign(e.target.value);
+                setEditingPoster(null);
+                setDraftCopy({});
+              }}
             >
               {campaigns.length === 0 && <option value="">{campaignsError ? "Could not load campaigns" : "No campaigns available"}</option>}
               {campaigns.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
@@ -214,6 +249,31 @@ export default function PosterGalleryPage() {
             {LANGUAGES.map((item) => <option key={item.code} value={item.code}>{item.label}</option>)}
           </select>
         </div>
+        <label className="block text-sm mt-3">
+          Poster platform
+          <select className="input-dark w-full" value={platform}
+            onChange={(event) => setPlatform(event.target.value as PosterPlatform | "")}>
+            <option value="">Campaign platform</option>
+            <option value="instagram">Instagram</option>
+            <option value="facebook">Facebook</option>
+            <option value="telegram">Telegram</option>
+            <option value="whatsapp">WhatsApp</option>
+          </select>
+        </label>
+        <label className="block text-sm mt-3">
+          Poster format
+          <select className="input-dark w-full" value={format}
+            onChange={(event) => setFormat(event.target.value as PosterFormatPreset | "")}>
+            <option value="">Platform default</option>
+            <option value="story">Portrait story (540 ? 960)</option>
+            <option value="square">Square feed (600 ? 600)</option>
+            <option value="landscape">Landscape (640 ? 360)</option>
+          </select>
+        </label>
+        <details className="mt-3">
+          <summary>Customize poster copy</summary>
+          <PosterCopyInputs values={draftCopy} onChange={setDraftCopy} />
+        </details>
       </div>
 
       {(() => {
@@ -275,6 +335,63 @@ export default function PosterGalleryPage() {
                     ) : null;
                   })()}
 
+                  {(p.provider.startsWith("local-sdxl") || p.provider === "local-composed-art-directed") && (
+                    editingPoster === p.id ? (
+                      <form className="space-y-2" onSubmit={async (event) => {
+                        event.preventDefault();
+                        setRevising(true);
+                        try {
+                          const original = p.creative_copy ?? {};
+                          const changes = Object.fromEntries(Object.entries(revision).filter(([key, value]) =>
+                            value !== undefined && value !== original[key as keyof PosterCopyChanges] && (value !== "" || key === "subheadline" || key === "supporting_message"),
+                          )) as PosterRevision;
+                          const revised = await api.posters.regenerate(p.id, changes);
+                          setPosters((items) => items.some((item) => item.id === p.id) ? [revised, ...items] : items);
+                          setEditingPoster(null);
+                        } catch (error) {
+                          toast.error(error instanceof Error ? error.message : "Failed to revise poster");
+                        } finally {
+                          setRevising(false);
+                        }
+                      }}>
+                        <PosterCopyInputs values={revision} onChange={setRevision} />
+                        <label className="block text-sm">
+                          Layout
+                          <select className="input-dark w-full" value={revision.layout ?? ""}
+                            onChange={(event) => setRevision({ ...revision, layout: (event.target.value || undefined) as PosterRevision["layout"] })}>
+                            <option value="">Keep current layout</option>
+                            <option value="hero_focused">Text above visual</option>
+                            <option value="offer_focused">Text below visual</option>
+                            <option value="lifestyle">Centered text</option>
+                          </select>
+                        </label>
+                        <label className="block text-sm">
+                          New visual style
+                          <input className="input-dark w-full" maxLength={200} value={revision.visual_style ?? ""}
+                            onChange={(event) => setRevision({ ...revision, visual_style: event.target.value })} />
+                        </label>
+                        <label className="block text-sm">
+                          New background direction
+                          <input className="input-dark w-full" maxLength={300} value={revision.background ?? ""}
+                            onChange={(event) => setRevision({ ...revision, background: event.target.value })} />
+                        </label>
+                        <button type="submit" disabled={revising}>Save revision</button>
+                        <button type="button" disabled={revising} onClick={() => setEditingPoster(null)}>Cancel</button>
+                      </form>
+                    ) : (
+                      <button type="button" onClick={() => {
+                        const copy = p.creative_copy ?? {};
+                        setRevision(Object.fromEntries(COPY_FIELDS.flatMap(([key]) =>
+                          typeof copy[key] === "string" ? [[key, copy[key]]] : [],
+                        )));
+                        setEditingPoster(p.id);
+                      }}>Revise poster</button>
+                    )
+                  )}
+
+                  {p.background_review?.verdict === "needs_review" && (
+                    <p className="text-xs text-amber-700">Background needs review</p>
+                  )}
                   {!ev ? (
                     <button
                       onClick={() => handleEvaluate(p.id)}
@@ -300,7 +417,8 @@ export default function PosterGalleryPage() {
                       </div>
                       {ev.is_fallback && (
                         <p className="text-[11px] text-amber-700 mb-2">
-                          Vision evaluation was unavailable, so this poster has not been scored or approved. Run it again.
+                          This poster is unscored.{" "}
+                          <button type="button" onClick={() => handleEvaluate(p.id)}>Run vision evaluation</button>
                         </p>
                       )}
                       <div className="h-1.5 bg-slate-200 rounded-full overflow-hidden">

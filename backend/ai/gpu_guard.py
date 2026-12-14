@@ -37,7 +37,8 @@ class GpuBusyError(RuntimeError):
 
 
 class GpuGuard:
-    def __init__(self) -> None:
+    def __init__(self, max_jobs: Optional[int] = None) -> None:
+        self._max_jobs = max_jobs
         self._semaphore: Optional[asyncio.Semaphore] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._limit: Optional[int] = None
@@ -46,7 +47,7 @@ class GpuGuard:
 
     def _get_semaphore(self) -> asyncio.Semaphore:
         loop = asyncio.get_running_loop()
-        limit = max(1, int(settings.AI_MAX_CONCURRENT_GPU_JOBS))
+        limit = self._max_jobs or max(1, int(settings.AI_MAX_CONCURRENT_GPU_JOBS))
         # Rebuilt if the event loop or the configured limit changed (tests,
         # reloads). Counters reset with it; in production neither ever changes.
         if self._semaphore is None or self._loop is not loop or self._limit != limit:
@@ -86,7 +87,7 @@ class GpuGuard:
         return {
             "running": self.running,
             "waiting": self.waiting,
-            "max_concurrent": self._limit or int(settings.AI_MAX_CONCURRENT_GPU_JOBS),
+            "max_concurrent": self._limit or self._max_jobs or int(settings.AI_MAX_CONCURRENT_GPU_JOBS),
         }
 
 

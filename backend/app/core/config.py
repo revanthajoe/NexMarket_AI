@@ -195,6 +195,9 @@ class Settings(BaseSettings):
     STORAGE_BACKEND: Literal["local", "s3"] = "local"
     POSTER_UPLOAD_DIR: str = "./assets/posters"
     STATIC_BASE_URL: str = "http://localhost:8000/static"
+    POSTER_ART_DIRECTION_ENABLED: bool = False
+    POSTER_ART_DIRECTION_VISION: bool = False
+    POSTER_BACKGROUND_RETRIES: int = Field(default=1, ge=0, le=2)
     SDXL_INFERENCE_STEPS: int = 28
     SDXL_LORA_PATH: str = "./ml/lora/sdxl_poster_lora.safetensors"
     SDXL_LORA_MIN_EXAMPLES: int = 8

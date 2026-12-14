@@ -50,7 +50,7 @@ _FONT_MIME = {"font/ttf": "ttf", "font/otf": "otf", "application/x-font-ttf": "t
 
 AssetType = Literal[
     "logo", "partner_logo", "product", "product_cutout",
-    "map_image", "font_regular", "font_bold",
+    "map_image", "font_regular", "font_bold", "screenshot", "approved_background",
 ]
 
 
@@ -147,6 +147,8 @@ async def get_brand_kit_info(
         "phone":           kit.phone,
         "website":         kit.website,
         "address_en":      kit.address_en,
+        "screenshot": _public_path(kit.screenshot_path),
+        "approved_background": _public_path(kit.approved_background_path),
         "address_ta":      kit.address_ta,
         # Which poster layout this kit currently qualifies for. Surfaced so the
         # dashboard can show *why* a poster looks the way it does, and what to

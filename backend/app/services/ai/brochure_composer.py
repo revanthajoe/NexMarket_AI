@@ -40,11 +40,15 @@ from pathlib import Path
 from typing import Optional
 
 from dataclasses import dataclass
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageOps
 
 from app.services.ai import text_shaper
 from app.services.ai.icon_library import draw_icon, pick_icon
 from app.services.ai.poster_composer import _hex_to_rgba, render_cta_pill
+
+class PosterLayoutError(ValueError):
+    """The requested creative cannot be rendered safely."""
+
 
 @dataclass
 class PosterCreativeSpec:
@@ -54,8 +58,6 @@ class PosterCreativeSpec:
 
     brand_name: str
     headline: str
-    subheadline: str
-    supporting_message: str
     offer: str
     cta: str
 
@@ -71,6 +73,17 @@ class PosterCreativeSpec:
     # Brand Kit colour for the CTA pill / split panel; empty keeps the default.
     # Separate field because `color_direction` is prose art direction, not a hex.
     brand_color_hex: str = ""
+    subheadline: str = ""
+    supporting_message: str = ""
+
+@dataclass
+class DynamicPosterLayout:
+    overlay: Image.Image
+    protected_regions: tuple[tuple[int, int, int, int], ...]
+    asset: Optional[Image.Image]
+    asset_origin: tuple[int, int]
+    asset_region: Optional[tuple[int, int, int, int]]
+
 
 logger = logging.getLogger(__name__)
 
@@ -601,194 +614,169 @@ class BrochureComposer:
             **dict(zip(("base_image_path", "kit", "output_path"), args[1:4]), **kwargs)
         )
 
-    def compose_dynamic(
-        self,
-        spec: PosterCreativeSpec,
-        base_image_path: str,
-        kit,
-        output_path: str,
-        target_width: int = 1080,
-        target_height: int = 1080,
-    ) -> str:
-        """Modern dynamic marketing composition engine."""
-        try:
-            W, H = target_width, target_height
-            margin_x = int(W * 0.05)
-            
-            from app.services.ai.poster_composer import PosterComposer
-            with Image.open(base_image_path) as raw:
-                img = raw.convert("RGBA")
-            img = PosterComposer._cover_resize(img, W, H)
-            
-            # Product Cutout Overlay
-            if kit and kit.product_cutout_path:
-                try:
-                    with Image.open(kit.product_cutout_path) as raw_cutout:
-                        cutout = raw_cutout.convert("RGBA")
-                    # Scale cutout to ~60% of canvas
-                    target_cutout_h = int(H * 0.6)
-                    cutout_scale = target_cutout_h / cutout.height
-                    new_cw, new_ch = int(cutout.width * cutout_scale), target_cutout_h
-                    cutout = cutout.resize((new_cw, new_ch), Image.LANCZOS)
-                    # Center the cutout
-                    img.alpha_composite(cutout, ((W - new_cw) // 2, (H - new_ch) // 2))
-                except Exception as exc:
-                    logger.warning("Failed to paste product cutout: %s", exc)
+    def _text_block(self, text, width, size, bold, color):
+        font = self._font_path(text, bold=bold)
+        lines = self._wrap(text, font, size, width)
+        tiles = []
+        for line in lines:
+            tile = text_shaper.render_text(line, font, size, color)
+            ink = tile.getchannel("A").getbbox()
+            if ink:
+                tiles.append(tile.crop(ink))
+        if not tiles or any(tile.width > width for tile in tiles):
+            return None
+        leading = max(2, size // 5)
+        block = Image.new("RGBA", (max(t.width for t in tiles),
+                                  sum(t.height for t in tiles) + leading * (len(tiles) - 1)))
+        y = 0
+        for tile in tiles:
+            block.alpha_composite(tile, (0, y))
+            y += tile.height + leading
+        return block
 
-            overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-            draw = ImageDraw.Draw(overlay)
+    @staticmethod
+    def _fit_asset(path, width, height):
+        with Image.open(path) as raw:
+            asset = ImageOps.exif_transpose(raw).convert("RGBA")
+        ink = asset.getchannel("A").getbbox()
+        if ink is None:
+            raise PosterLayoutError("A supplied poster asset is fully transparent.")
+        asset = asset.crop(ink)
+        asset.thumbnail((width, height), Image.Resampling.LANCZOS)
+        return asset
 
-            # Brand Kit colour for the CTA pill and split panel; unset keeps the
-            # composer's own defaults (red pill, dark panel).
-            brand_rgba = _hex_to_rgba(spec.brand_color_hex) if spec.brand_color_hex else None
+    def plan_dynamic(
+        self, spec: PosterCreativeSpec, kit, target_width: int, target_height: int,
+        safe_margin_pct: float = 0.06,
+    ) -> DynamicPosterLayout:
+        """Compute the same raster layout used by the final compositor."""
+        W, H = target_width, target_height
+        edge = min(W, H)
+        margin = max(1, round(edge * safe_margin_pct))
+        gap = max(4, round(edge * 0.018))
+        width = W - 2 * margin
+        bottom = H - margin
+        white = (255, 255, 255, 255)
+        panel = (12, 16, 24, 224)
+        protected = []
+        overlay = Image.new("RGBA", (W, H))
+        draw = ImageDraw.Draw(overlay)
 
-            # Gradient overlays for text contrast
-            if spec.composition_strategy in ["offer_focused", "hero_focused", "minimal"]:
-                grad_h = int(H * 0.45)
-                grad_y = H - grad_h
-                for row in range(grad_h):
-                    alpha = int(230 * (row / grad_h))
-                    draw.line([(0, grad_y + row), (W, grad_y + row)], fill=(10, 12, 18, alpha))
-                
-                # Top gradient for logo/brand
-                top_grad_h = int(H * 0.15)
-                for row in range(top_grad_h):
-                    alpha = int(180 * (1.0 - (row / top_grad_h)))
-                    draw.line([(0, row), (W, row)], fill=(10, 12, 18, alpha))
+        logo = getattr(kit, "logo_path", None)
+        brand = (self._fit_asset(logo, width // 3, max(1, round(edge * 0.12))) if logo
+                 else self._text_block(spec.brand_name or spec.product_name, width - 2 * gap,
+                                       max(12, round(edge * 0.037)), True, white))
+        if brand is None:
+            raise PosterLayoutError("The brand name does not fit. Use a shorter name or a logo.")
+        if not logo:
+            draw.rectangle((margin, margin, margin + brand.width + 2 * gap,
+                            margin + brand.height + 2 * gap), fill=panel)
+        inset = 0 if logo else gap
+        overlay.alpha_composite(brand, (margin + inset, margin + inset))
+        protected.append((margin, margin, margin + brand.width + 2 * inset + int(not logo),
+                          margin + brand.height + 2 * inset + int(not logo)))
+        top = margin + brand.height + 2 * inset + gap
 
-                if spec.composition_strategy == "hero_focused":
-                    # The hero layout puts brand, headline, offer and CTA in the upper-left block. With
-                    # only top/bottom gradients, white copy sat directly on bright backdrops (white walls,
-                    # light screens) and was unreadable. Darken the left side, fading to clear.
-                    # Drawn on its own layer and alpha-composited: ImageDraw *replaces* pixels, so
-                    # drawing straight onto the overlay erased the bottom gradient under it and left
-                    # a hard vertical edge where this scrim ended.
-                    side_w = int(W * 0.62)
-                    scrim = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-                    scrim_draw = ImageDraw.Draw(scrim)
-                    for col in range(side_w):
-                        alpha = int(170 * (1.0 - col / side_w) ** 1.5)
-                        scrim_draw.line([(col, 0), (col, H)], fill=(10, 12, 18, alpha))
-                    overlay.alpha_composite(scrim)
-            
-            elif spec.composition_strategy == "split_visual":
-                split_h = int(H * 0.35)
-                bg_color = brand_rgba[:3] + (240,) if brand_rgba else (25, 28, 38, 240)
-                draw.rectangle([0, H - split_h, W, H], fill=bg_color)
-            
-            # Brand / Logo
-            brand_bottom = margin_x
-            if kit and kit.logo_path:
-                try:
-                    with Image.open(kit.logo_path) as raw_logo:
-                        logo = raw_logo.convert("RGBA")
-                    scale = min(int(W * 0.25) / logo.width, 250 / logo.width, (H * 0.2) / logo.height)
-                    logo = logo.resize((max(1, int(logo.width * scale)), max(1, int(logo.height * scale))), Image.LANCZOS)
-                    overlay.alpha_composite(logo, (margin_x, margin_x))
-                    brand_bottom += logo.height
-                except Exception as e:
-                    logger.warning("Failed to paste logo: %s", e)
+        contact = " ? ".join(value for value in (
+            getattr(kit, "phone", ""), getattr(kit, "website", ""),
+            getattr(kit, "address_en", "") or getattr(kit, "address_ta", ""),
+        ) if value)
+        if contact:
+            footer = self._text_block(contact, width - 2 * gap, max(11, round(edge * 0.026)), False, white)
+            if footer is None or footer.height > H * 0.16:
+                raise PosterLayoutError("The contact footer does not fit. Shorten the contact details.")
+            y = bottom - footer.height - 2 * gap
+            draw.rectangle((margin, y, W - margin - 1, bottom - 1), fill=panel)
+            overlay.alpha_composite(footer, (margin + gap, y + gap))
+            protected.append((margin, y, W - margin, bottom))
+            bottom = y - gap
+
+        cutout_path = getattr(kit, "product_cutout_path", None)
+        # Reserve both axes for the product before trying to fit any copy.
+        side_by_side = bool(cutout_path and W >= H)
+        art_h = round((bottom - top) * 0.30) if cutout_path and not side_by_side else 0
+        art_w = round(width * 0.30) if side_by_side else 0
+        text_w = width - art_w - (gap if art_w else 0)
+        if art_h:
+            top += art_h + gap
+        available = bottom - top
+        pill = _hex_to_rgba(spec.brand_color_hex, default=(220, 40, 40, 255))
+        rgb = [v / 255 for v in pill[:3]]
+        light = sum(w * (v / 12.92 if v <= .04045 else ((v + .055) / 1.055) ** 2.4)
+                    for w, v in zip((.2126, .7152, .0722), rgb))
+        cta_ink = (0, 0, 0, 255) if light > .179 else white
+        fields = (
+            (spec.headline, .068 if spec.composition_strategy == "offer_focused" else .057, True, white),
+            (spec.subheadline, .037, False, white),
+            (spec.offer, .047, True, white),
+            (spec.supporting_message, .032, False, white),
+            (spec.cta, .037, True, cta_ink),
+        )
+        blocks = []
+        for scale in (1, .90, .80, .70, .60, .50):
+            blocks = []
+            for index, (value, fraction, bold, color) in enumerate(fields):
+                if not value or not value.strip():
+                    continue
+                is_cta = index == 4
+                block = self._text_block(value, text_w - gap * (6 if is_cta else 2),
+                                         max(12, round(edge * fraction * scale)), bold, color)
+                if block is None:
+                    break
+                blocks.append((block, is_cta))
             else:
-                brand_font = self._font_path(spec.brand_name, bold=True)
-                brand_img = text_shaper.render_text(spec.brand_name, brand_font, int(H * 0.035), (255, 255, 255, 255))
-                overlay.alpha_composite(brand_img, (margin_x, margin_x))
-                brand_ink = brand_img.getbbox()
-                if brand_ink:
-                    brand_bottom += brand_ink[3]
+                height = gap * (len(blocks) + 1) + sum(b.height + (2 * gap if cta else 0)
+                                                         for b, cta in blocks)
+                if height <= available:
+                    break
+        else:
+            raise PosterLayoutError("Poster text does not fit this format. Shorten the copy or choose a larger format.")
 
-            # Typography sizes
-            hl_size = int(H * 0.08) if spec.composition_strategy == "offer_focused" else int(H * 0.065)
-            offer_size = int(H * 0.045)
+        art = None
+        art_origin = (0, 0)
+        art_region = None
+        if cutout_path:
+            art = self._fit_asset(cutout_path, art_w or width, available if art_w else art_h)
+            x = W - margin - art_w + (art_w - art.width) // 2 if art_w else (W - art.width) // 2
+            y = top + (available - art.height) // 2 if art_w else top - gap - (art_h + art.height) // 2
+            art_origin = (x, y)
+            art_region = (x, y, x + art.width, y + art.height)
 
-            # Draw Headline with wrapping
-            hl_font = self._font_path(spec.headline, bold=True)
-            hl_y = H - int(H * 0.38) if spec.composition_strategy != "split_visual" else H - int(H * 0.32)
-            if spec.composition_strategy == "hero_focused":
-                hl_y = int(H * 0.12)
-            # Keep enough space for complex-script ascenders and combining marks.
-            # Their visible glyphs can extend above the nominal font metrics, so
-            # the earlier 2% gap still let Tamil headlines touch the brand wordmark.
-            hl_y = max(hl_y, brand_bottom + int(H * 0.06))
-                
-            # Quick text wrap implementation
-            words = spec.headline.upper().split()
-            lines = []
-            curr_line = ""
-            for word in words:
-                test_line = f"{curr_line} {word}".strip()
-                if text_shaper.measure_text(test_line, hl_font, hl_size)[0] < (W - margin_x * 2):
-                    curr_line = test_line
-                else:
-                    if curr_line: lines.append(curr_line)
-                    curr_line = word
-            if curr_line: lines.append(curr_line)
-            
-            current_y = hl_y
-            for line in lines:
-                line_img = text_shaper.render_text(line, hl_font, hl_size, (255, 255, 255, 255))
-                overlay.alpha_composite(line_img, (margin_x, current_y))
-                current_y += line_img.height + int(H * 0.01)
-            
-            # Draw Offer
-            offer_font = self._font_path(spec.offer, bold=False)
-            offer_y = current_y + int(H * 0.01)
-            offer_img = text_shaper.render_text(spec.offer, offer_font, offer_size, (240, 240, 240, 255))
-            overlay.alpha_composite(offer_img, (margin_x, offer_y))
+        if spec.composition_strategy in {"offer_focused", "split_visual", "minimal"}:
+            top = bottom - height
+        elif spec.composition_strategy == "lifestyle":
+            top += (available - height) // 2
+        draw.rounded_rectangle((margin, top, margin + text_w - 1, top + height - 1),
+                               radius=gap, fill=panel)
+        protected.append((margin, top, margin + text_w, top + height))
+        y = top + gap
+        for block, is_cta in blocks:
+            x = margin + gap
+            if is_cta:
+                draw.rounded_rectangle((x, y, x + block.width + 4 * gap - 1,
+                                        y + block.height + 2 * gap - 1), radius=gap, fill=pill)
+                overlay.alpha_composite(block, (x + 2 * gap, y + gap))
+                y += 2 * gap
+            else:
+                overlay.alpha_composite(block, (x, y))
+            y += block.height + gap
+        return DynamicPosterLayout(overlay, tuple(protected), art, art_origin, art_region)
 
-            # Draw CTA Pill
-            cta_y = offer_y + offer_img.height + int(H * 0.03)
-            cta_font = self._font_path(spec.cta, bold=True)
-            pill_color = brand_rgba or (220, 40, 40, 255)
-            
-            cta_text = spec.cta.upper()
-            cta_text_size = int(H * 0.035)
-            cta_text_w, cta_text_h = text_shaper.measure_text(cta_text, cta_font, cta_text_size)
-            
-            pill_h = int(cta_text_h * 2.5)
-            pill_w = int(cta_text_w + pill_h * 1.5)
-            draw.rounded_rectangle([margin_x, cta_y, margin_x + pill_w, cta_y + pill_h], radius=int(pill_h*0.5), fill=pill_color)
-            
-            cta_img = text_shaper.render_text(cta_text, cta_font, cta_text_size, (255, 255, 255, 255))
-            overlay.alpha_composite(cta_img, (margin_x + (pill_w - cta_img.width)//2, cta_y + (pill_h - cta_img.height)//2))
-            
-            # Contact Footer
-            if kit and kit.has_contact_details():
-                footer_h = int(H * 0.08)
-                footer_y = H - footer_h
-                draw.rectangle([0, footer_y, W, H], fill=(20, 22, 28, 240))
-                
-                contact_parts = []
-                if kit.phone: contact_parts.append(kit.phone)
-                if kit.website: contact_parts.append(kit.website)
-                if kit.address_en: contact_parts.append(kit.address_en)
-                
-                if contact_parts:
-                    contact_text = " • ".join(contact_parts)
-                    contact_font = self._font_path(contact_text, bold=False)
-                    contact_size = int(footer_h * 0.35)
-                    
-                    # Truncate if too long
-                    while contact_parts and text_shaper.measure_text(contact_text, contact_font, contact_size)[0] > (W - margin_x * 2):
-                        contact_parts.pop()
-                        contact_text = " • ".join(contact_parts)
-                        
-                    if contact_text:
-                        contact_img = text_shaper.render_text(contact_text, contact_font, contact_size, (200, 200, 200, 255))
-                        overlay.alpha_composite(
-                            contact_img, 
-                            ((W - contact_img.width) // 2, footer_y + (footer_h - contact_img.height) // 2)
-                        )
+    def compose_dynamic(
+        self, spec: PosterCreativeSpec, base_image_path: str, kit, output_path: str,
+        target_width: int = 1080, target_height: int = 1080, safe_margin_pct: float = 0.06,
+        *, layout: Optional[DynamicPosterLayout] = None,
+    ) -> str:
+        from app.services.ai.poster_composer import PosterComposer
 
-            img.alpha_composite(overlay, (0, 0))
-            
-            out = img.convert("RGB")
-            out.save(output_path, format="PNG", optimize=True)
-            logger.info("brochure_composer composed DYNAMIC %s (%dx%d) layout=%s", output_path, W, H, spec.composition_strategy)
-            return output_path
-            
-        except Exception as exc:
-            logger.error("brochure_composer.compose_dynamic failed: %s", exc, exc_info=True)
-            raise
+        layout = layout or self.plan_dynamic(spec, kit, target_width, target_height, safe_margin_pct)
+        with Image.open(base_image_path) as raw:
+            img = PosterComposer._cover_resize(raw.convert("RGBA"), target_width, target_height)
+        if layout.asset is not None:
+            img.alpha_composite(layout.asset, layout.asset_origin)
+        img.alpha_composite(layout.overlay)
+        img.convert("RGB").save(output_path, format="PNG", optimize=True)
+        return output_path
 
     def compose_legacy(
         self,

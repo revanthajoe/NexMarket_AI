@@ -21,11 +21,12 @@ import logging
 import threading
 from typing import List, Optional
 
-from ai.gpu_guard import gpu_guard
+from ai.gpu_guard import GpuGuard, gpu_guard
 from ai.model_manager import model_manager
 from ai.optimization.bandit_service import bandit_service
 
 logger = logging.getLogger(__name__)
+_sdxl_serial = GpuGuard(max_jobs=1)
 
 
 class InferenceManager:
@@ -50,14 +51,29 @@ class InferenceManager:
         model_version_id: Optional[str] = None,
     ) -> dict:
         """Generate one marketing poster image with SDXL."""
-        async with gpu_guard.slot("sdxl"), model_manager.session(
+        async with _sdxl_serial.slot("sdxl"), gpu_guard.slot("sdxl"), model_manager.session(
             "sdxl",
             runtime_config={"lora_path": lora_path, "model_version_id": model_version_id},
         ) as svc:
             loop = asyncio.get_event_loop()
-            return await loop.run_in_executor(
+            inference = loop.run_in_executor(
                 None, lambda: svc.generate(prompt, product_name, variation, negative_prompt, width, height, seed)
             )
+            try:
+                return await asyncio.shield(inference)
+            except asyncio.CancelledError:
+                # Cancelling the waiter does not stop CUDA work in the worker
+                # thread. Keep the model lease and SDXL slot until it exits.
+                while not inference.done():
+                    try:
+                        await asyncio.shield(inference)
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception:
+                        break
+                if not inference.cancelled():
+                    inference.exception()
+                raise
 
     # ─────────────────────────────────────────────────────────────────────────
     # 2. POSTER EVALUATION (priority 2 — Qwen2.5-VL)

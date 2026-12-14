@@ -31,13 +31,17 @@ import re
 import time
 import uuid
 from pathlib import Path
+from copy import copy
+from dataclasses import asdict, replace
+from urllib.parse import urlsplit
 from typing import Optional
 
 from ai.gpu_guard import GpuBusyError
 from app.core.config import settings
 from app.core.logging import get_logger
 from app.services.ai.brand_kit import get_brand_kit
-from app.services.ai.platform_formats import get_format
+from app.services.ai.platform_formats import resolve_export
+from app.services.ai.brochure_composer import BrochureComposer, PosterCreativeSpec, PosterLayoutError
 from app.services.ai.stage_timer import StageTimer
 from app.utils.filenames import safe_slug
 
@@ -52,6 +56,46 @@ _MOCK_PNG_BYTES = base64.b64decode(
 
 
 # ── Language-aware CTA strings ──────────────────────────────────────────────
+
+_BRAND_RENDER_FIELDS = ("brand_color_hex", "phone", "website", "address_en", "address_ta")
+_BRAND_ASSET_FIELDS = ("logo_path", "product_cutout_path", "font_regular_path", "font_bold_path")
+
+
+def _render_brand_kit(kit, saved, art_direction=False):
+    """Keep the render independent of later brand-kit uploads."""
+    directory = _UPLOAD.parent / "poster_creative_assets"
+    snapshot = dict(saved) if saved is not None else {
+        field: getattr(kit, field, None) for field in _BRAND_RENDER_FIELDS
+    }
+    render_kit = copy(kit)
+    for field in _BRAND_RENDER_FIELDS:
+        setattr(render_kit, field, snapshot.get(field))
+    asset_fields = _BRAND_ASSET_FIELDS + (
+        ("product_image_path", "screenshot_path", "approved_background_path") if art_direction else ()
+    )
+    for field in asset_fields:
+        if field not in snapshot:
+            original = getattr(kit, field, None)
+            snapshot[field] = None
+            if original:
+                data = Path(original).read_bytes()
+                filename = hashlib.sha256(data).hexdigest() + Path(original).suffix.lower()
+                directory.mkdir(parents=True, exist_ok=True)
+                asset = directory / filename
+                if not asset.is_file():
+                    temporary = directory / f"{uuid.uuid4().hex}.tmp"
+                    temporary.write_bytes(data)
+                    temporary.replace(asset)
+                snapshot[field] = filename
+        filename = snapshot.get(field)
+        if filename and (
+            not re.fullmatch(r"[0-9a-f]{64}\.[a-z0-9]+", filename)
+            or not (directory / filename).is_file()
+        ):
+            raise PosterLayoutError("An original brand asset is unavailable. Generate a new poster with the current brand kit.")
+        setattr(render_kit, field, str(directory / filename) if filename else None)
+    return render_kit, snapshot
+
 
 _CTA_MAP: dict[str, dict[str, str]] = {
     "en": {"buy": "SHOP NOW",   "learn": "LEARN MORE",  "offer": "GRAB OFFER", "default": "DISCOVER"},
@@ -338,6 +382,11 @@ class PosterGeneratorService:
         language:        Optional[str] = None,
         sdxl_model_version_id: Optional[str] = None,
         sdxl_lora_path: Optional[str] = None,
+        format_preset: Optional[str] = None,
+        copy_changes: Optional[dict] = None,
+        improvement_instruction: Optional[str] = None,
+        revision: Optional[dict] = None,
+        source_metadata: Optional[dict] = None,
     ) -> dict:
         logger.info("poster_generate variation=%d provider=%s platform=%s", variation, settings.IMAGE_PROVIDER, platform)
 
@@ -346,21 +395,29 @@ class PosterGeneratorService:
                 campaign_name, product_name, description, offer,
                 target_audience, campaign_goal, brand_style or "",
                 variation, platform, campaign_id, seed, language,
-                sdxl_model_version_id, sdxl_lora_path,
+                sdxl_model_version_id, sdxl_lora_path, format_preset, copy_changes,
+                improvement_instruction, revision, source_metadata,
             )
         elif settings.IMAGE_PROVIDER == "openai":
+            if format_preset or copy_changes or improvement_instruction:
+                raise PosterLayoutError("Poster formats and revisions require the local renderer.")
             return await self._generate_openai("A placeholder prompt", product_name, variation)
         elif settings.IMAGE_PROVIDER == "mock":
-            return await self._generate_mock(product_name, variation)
+            return await self._generate_mock(product_name, variation, format_preset, platform)
         else:
             raise ValueError(f"Unsupported IMAGE_PROVIDER={settings.IMAGE_PROVIDER!r}")
 
-    async def _generate_mock(self, product_name: str, variation: int) -> dict:
+    async def _generate_mock(self, product_name: str, variation: int, format_preset=None, platform="instagram") -> dict:
         """Return a deterministic mock poster payload without heavy model providers."""
         slug = safe_slug(product_name) or "campaign"
         fname = f"{slug}_mock_v{variation}_{uuid.uuid4().hex[:8]}.png"
         fpath = _UPLOAD / fname
-        fpath.write_bytes(_MOCK_PNG_BYTES)
+        if format_preset:
+            from PIL import Image
+            fmt = resolve_export(platform, format_preset)
+            Image.new("RGB", (fmt.width, fmt.height), "#242938").save(fpath)
+        else:
+            fpath.write_bytes(_MOCK_PNG_BYTES)
         return {
             "image_url": f"{settings.STATIC_BASE_URL}/posters/{fname}",
             "prompt_used": "mock image generation",
@@ -386,6 +443,11 @@ class PosterGeneratorService:
         language:        Optional[str] = None,
         sdxl_model_version_id: Optional[str] = None,
         sdxl_lora_path: Optional[str] = None,
+        format_preset: Optional[str] = None,
+        copy_changes: Optional[dict] = None,
+        improvement_instruction: Optional[str] = None,
+        revision: Optional[dict] = None,
+        source_metadata: Optional[dict] = None,
     ) -> dict:
         # Declared outside the try: a retry attempt exists only to *improve* on
         # an earlier one, so if a later attempt crashes we must still be able to
@@ -406,14 +468,36 @@ class PosterGeneratorService:
             language = language or kit.language
 
             # ── Platform format ────────────────────────────────────────────
-            fmt = get_format(platform)
+            source = source_metadata or {}
+            revision = revision or {}
+            changes = copy_changes or {}
+            fmt = resolve_export(platform, format_preset, source.get("format"))
+            original = source.get("creative_spec")
+            original_copy = source.get("brochure_spec")
+            layout_edits = {
+                "improve text readability", "strengthen CTA visibility",
+                "improve subject placement and layout balance", "improve brand consistency",
+                "improve contrast and visual hierarchy",
+            }
+            legacy_layout = bool(improvement_instruction and not revision and
+                                 set(improvement_instruction.split("; ")) <= layout_edits)
+            reuse = bool(improvement_instruction and
+                         ((revision and not (revision.get("visual_style") or revision.get("background")))
+                          or (legacy_layout and (original or original_copy))))
+            if reuse and not (original or original_copy):
+                raise PosterLayoutError("This poster has no saved copy to revise. Generate a new poster first.")
+            if reuse:
+                path = urlsplit(source.get("visual_url") or "").path
+                background = _UPLOAD / Path(path).name
+                if background.suffix.lower() != ".png" or not background.is_file():
+                    raise PosterLayoutError("The original background is unavailable. Request a new background to revise this poster.")
             logger.info("poster_format platform=%s %dx%d sdxl=%dx%d", fmt.platform, fmt.width, fmt.height, fmt.sdxl_width, fmt.sdxl_height)
 
             # ── CTA ────────────────────────────────────────────────────────
             cta = _get_cta(language, campaign_goal, offer)
 
             # ── Generation loop ─────────────────────────────────────────────
-            max_attempts  = 3
+            max_attempts  = 1 if improvement_instruction else 3
             threshold     = 70.0
             weaknesses    = ""
             suggestions   = ""
@@ -431,14 +515,32 @@ class PosterGeneratorService:
             # every single time and the layout engine below never ran once.
             layout = kit.pick_layout()
 
-            from app.services.ai.brochure_composer import BrochureComposer
+            art_directed = settings.POSTER_ART_DIRECTION_ENABLED or bool(reuse and source.get("art_direction"))
+            kit, brand_snapshot = await asyncio.to_thread(
+                _render_brand_kit, kit, source.get("brand_snapshot"), art_directed,
+            )
             composer = BrochureComposer(
                 font_bold_path=kit.font_bold_path,
-                font_reg_path =kit.font_regular_path,
+                font_reg_path=kit.font_regular_path,
             )
+            if art_directed:
+                from app.services.ai.art_directed_poster import render_art_directed
+
+                brief = dict(campaign_name=campaign_name, product_name=product_name,
+                             description=description, offer=offer, target_audience=target_audience,
+                             campaign_goal=campaign_goal, brand_style=brand_style)
+                return await render_art_directed(
+                    brief=brief, kit=kit, brand_snapshot=brand_snapshot, composer=composer, fmt=fmt,
+                    preset=format_preset, language=language, variation=variation,
+                    seed=seed if seed is not None else _derive_seed(campaign_id, variation), cta=cta,
+                    changes=changes, revision=revision, instruction=improvement_instruction,
+                    source=source, reuse_path=background if reuse else None,
+                    legacy_layout=legacy_layout, lora_path=sdxl_lora_path,
+                    model_version_id=sdxl_model_version_id, upload=_UPLOAD,
+                )
             timer = StageTimer()
             with timer.stage("copy_spec"):
-                brochure_spec = await generate_brochure_spec(
+                brochure_spec = dict(original_copy or {}) if original or original_copy else await generate_brochure_spec(
                     product_name    = product_name,
                     campaign_name   = campaign_name,
                     description     = description,
@@ -449,9 +551,9 @@ class PosterGeneratorService:
                     brand_name      = product_name,
                 )
             brochure_spec["brand_color_hex"] = kit.brand_color_hex
-            cta = brochure_spec["cta"]  # brochure spec already resolved this via _get_cta
+            cta = brochure_spec.get("cta") or cta  # brochure spec already resolved this via _get_cta
             with timer.stage("design_spec", attempt=1):
-                design_spec = await generate_visual_design_spec(
+                design_spec = (source.get("visual_spec") or {}) if reuse else await generate_visual_design_spec(
                     product_name=product_name,
                     description=description,
                     offer=offer,
@@ -460,6 +562,7 @@ class PosterGeneratorService:
                     platform=platform,
                     aspect_ratio=fmt.aspect_ratio,
                     brand_style=brand_style,
+                    feedback=improvement_instruction or "",
                 )
             logger.info(
                 "poster_generate layout=%s campaign_id=%s copy_fallback=%s design_fallback=%s",
@@ -544,6 +647,11 @@ class PosterGeneratorService:
                     sdxl_prompt = f"Marketing image for {product_name}, {concept}, professional marketing photography"
 
                 sdxl_prompt = " ".join(sdxl_prompt.split())  # collapse whitespace
+                if improvement_instruction and not reuse:
+                    direction = ", ".join(value for value in (
+                        revision.get("visual_style"), revision.get("background"),
+                    ) if value) or improvement_instruction
+                    sdxl_prompt = f"{direction}, {sdxl_prompt}"
                 # No character cap here anymore: a character count was never
                 # equivalent to CLIP's real 77-*token* limit (that's why
                 # prompts were still getting silently truncated by CLIP
@@ -591,7 +699,11 @@ class PosterGeneratorService:
                 # different attempts/variations still get visually distinct results.
                 attempt_seed = (seed if seed is not None else _derive_seed(campaign_id, variation)) + (attempt - 1)
                 with timer.stage("sdxl", attempt=attempt, width=fmt.sdxl_width, height=fmt.sdxl_height):
-                    result = await inference_manager.generate_poster(
+                    result = {
+                        "image_url": source["visual_url"],
+                        "seed": source.get("seed"),
+                        "lora_loaded": source.get("sdxl_lora_loaded", False),
+                    } if reuse else await inference_manager.generate_poster(
                         prompt=sdxl_prompt,
                         product_name=product_name,
                         variation=variation,
@@ -605,18 +717,20 @@ class PosterGeneratorService:
                 visual_url  = result.get("image_url", "")
                 resolved_seed = result.get("seed", attempt_seed)
                 visual_fname = visual_url.split("/")[-1]
-                visual_path  = _UPLOAD / visual_fname
+                visual_path = background if reuse else _UPLOAD / visual_fname
 
                 # Step 4 — Poster Composition
-                final_fname = f"final_a{attempt}_{visual_fname}"
+                if reuse:
+                    sdxl_prompt = source.get("source_prompt") or sdxl_prompt
+                    sdxl_model_version_id = source.get("sdxl_model_version_id")
+                final_fname = f"revision_{uuid.uuid4().hex}.png" if reuse else f"final_a{attempt}_{visual_fname}"
                 final_path  = _UPLOAD / final_fname
 
-                from app.services.ai.brochure_composer import PosterCreativeSpec
                 # Distribute variations across the strategies
                 comp_strategies = ["hero_focused", "offer_focused", "lifestyle", "minimal"]
                 comp_strategy = comp_strategies[variation % len(comp_strategies)]
                 
-                creative_spec = PosterCreativeSpec(
+                creative_spec = PosterCreativeSpec(**original) if original else PosterCreativeSpec(
                     campaign_objective=campaign_goal,
                     product_name=product_name,
                     target_audience=target_audience,
@@ -624,7 +738,7 @@ class PosterGeneratorService:
                     # The brochure spec carries the poster language's copy in *_local. Only the
                     # English fields used to be passed here, so a Tamil/Hindi poster printed an
                     # English headline and offer with a translated CTA.
-                    headline=_localized(brochure_spec, "headline", language),
+                    headline=_localized(brochure_spec, "headline", language) or campaign_name,
                     subheadline=_localized(brochure_spec, "subheadline", language),
                     supporting_message=_localized(brochure_spec, "why_title", language),
                     # Offer band and CTA pill are separate elements — passing the
@@ -641,6 +755,14 @@ class PosterGeneratorService:
                     variation_index=variation
                 )
 
+                strategy = revision.get("layout") or creative_spec.composition_strategy
+                if reuse and legacy_layout:
+                    strategy = "offer_focused" if strategy == "hero_focused" else "hero_focused"
+                creative_spec = replace(
+                    creative_spec, **changes, composition_strategy=strategy,
+                    visual_style=revision.get("visual_style") or creative_spec.visual_style,
+                )
+
                 loop = asyncio.get_event_loop()
                 with timer.stage("compose", attempt=attempt):
                     await loop.run_in_executor(
@@ -651,7 +773,8 @@ class PosterGeneratorService:
                             kit=kit,
                             output_path=str(fp),
                             target_width=fmt.width,
-                            target_height=fmt.height
+                            target_height=fmt.height,
+                            safe_margin_pct=fmt.safe_margin_pct,
                         ),
                     )
 
@@ -664,7 +787,11 @@ class PosterGeneratorService:
                     f"Offer: {offer} | Platform: {platform} | Language: {language}"
                 )
                 with timer.stage("vl_eval", attempt=attempt):
-                    eval_result = await poster_evaluator.evaluate(str(final_path), context=eval_context)
+                    if reuse:
+                        from ai.vision.evaluation_schema import unscored_evaluation
+                        eval_result = poster_evaluator.normalize(unscored_evaluation("revision_pending_review"))
+                    else:
+                        eval_result = await poster_evaluator.evaluate(str(final_path), context=eval_context)
                 # A fallback evaluation must not count as a pass — see
                 # _effective_score.
                 score = _effective_score(eval_result)
@@ -676,6 +803,16 @@ class PosterGeneratorService:
                     "variation_index": variation,
                     "metadata_": {
                         "visual_url":   visual_url,
+                        "creative_spec": asdict(creative_spec),
+                        "brand_snapshot": brand_snapshot,
+                        "format_preset": format_preset,
+                        "improvement_instruction": improvement_instruction,
+                        "background_reused": reuse,
+                        "campaign_brief": {
+                            "campaign_name": campaign_name, "product_name": product_name,
+                            "description": description, "offer": offer, "target_audience": target_audience,
+                            "campaign_goal": campaign_goal, "brand_style": brand_style,
+                        },
                         "visual_spec":  design_spec,
                         "evaluation":   eval_result,
                         "selected_attempt": attempt,
@@ -747,7 +884,7 @@ class PosterGeneratorService:
 
             return best_result
 
-        except GpuBusyError:
+        except (GpuBusyError, PosterLayoutError):
             raise  # not a generation failure: surface 503 instead of wrapping it
         except Exception as exc:
             logger.error("poster_generate_local_error variation=%d: %s", variation, exc, exc_info=True)

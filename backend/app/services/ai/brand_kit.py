@@ -59,7 +59,7 @@ def validate_asset_bytes(asset_type: str, file_bytes: bytes, extension: str) -> 
 # Valid values for the upload endpoint's asset_type.
 ASSET_TYPES = (
     "logo", "partner_logo", "product", "product_cutout",
-    "map_image", "font_regular", "font_bold",
+    "map_image", "font_regular", "font_bold", "screenshot", "approved_background",
 )
 
 # Text fields persisted in meta.json alongside language/brand_color_hex.
@@ -85,6 +85,8 @@ class BrandKit:
         website: Optional[str] = None,
         address_en: Optional[str] = None,
         address_ta: Optional[str] = None,
+        screenshot_path: Optional[str] = None,
+        approved_background_path: Optional[str] = None,
     ):
         self.campaign_id = campaign_id
         self.logo_path = logo_path
@@ -100,6 +102,8 @@ class BrandKit:
         self.website = website
         self.address_en = address_en
         self.address_ta = address_ta
+        self.screenshot_path = screenshot_path
+        self.approved_background_path = approved_background_path
 
     @property
     def kit_dir(self) -> Path:
@@ -173,6 +177,8 @@ def get_brand_kit(campaign_id: str) -> BrandKit:
         partner_logo_path   = _find("partner_logo", _IMAGE_EXTS),
         product_image_path  = _find("product", _IMAGE_EXTS),
         product_cutout_path = _find("product_cutout", _IMAGE_EXTS),
+        screenshot_path     = _find("screenshot", _IMAGE_EXTS),
+        approved_background_path = _find("approved_background", _IMAGE_EXTS),
         map_image_path      = _find("map_image", _IMAGE_EXTS),
         font_regular_path   = _find("font_regular", _FONT_EXTS) or str(text_shaper.FONT_LATIN_REGULAR),
         font_bold_path      = _find("font_bold", _FONT_EXTS) or str(text_shaper.FONT_LATIN_BOLD),

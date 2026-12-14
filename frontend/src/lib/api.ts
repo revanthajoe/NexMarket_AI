@@ -272,13 +272,16 @@ export const api = {
       req<PosterEvaluation[]>(`/posters/${poster_id}/evaluations`),
     getFeedback: (poster_id: string) =>
       req<PosterFeedback[]>(`/posters/${poster_id}/feedback`),
-    generate: (campaign_id: string, variations = 1, language?: string) =>
+    generate: (campaign_id: string, variations = 1, language?: string, format?: PosterFormatPreset, copy?: PosterCopyChanges, platform?: PosterPlatform) =>
       req<Poster[]>("/posters/generate", {
         method: "POST",
-        body: JSON.stringify({ campaign_id, variations, language }),
+        body: JSON.stringify({ campaign_id, variations, language, format, copy, platform }),
       }, AI_REQUEST_TIMEOUT_MS),
-    regenerate: (poster_id: string) =>
-      req<Poster>(`/posters/${poster_id}/regenerate`, { method: "POST" }, AI_REQUEST_TIMEOUT_MS),
+    regenerate: (poster_id: string, changes?: PosterRevision) =>
+      req<Poster>(`/posters/${poster_id}/regenerate`, {
+        method: "POST",
+        body: changes ? JSON.stringify(changes) : undefined,
+      }, AI_REQUEST_TIMEOUT_MS),
     evaluate: (poster_id: string) =>
       req<PosterEvaluation>(`/posters/${poster_id}/evaluate`, { method: "POST" }, AI_REQUEST_TIMEOUT_MS),
   },
@@ -458,6 +461,15 @@ export interface CampaignCreate {
   click_url?: string | null;
 }
 
+export type PosterPlatform = "instagram" | "facebook" | "telegram" | "whatsapp";
+export type PosterFormatPreset = "story" | "square" | "landscape";
+export type PosterCopyChanges = Partial<Record<"headline" | "subheadline" | "offer" | "supporting_message" | "cta", string>>;
+export type PosterRevision = PosterCopyChanges & {
+  layout?: "hero_focused" | "offer_focused" | "lifestyle" | "minimal" | "split_visual";
+  visual_style?: string;
+  background?: string;
+};
+
 export interface Poster {
   id: string;
   campaign_id: string;
@@ -472,6 +484,11 @@ export interface Poster {
   /** Poster language code (from generation metadata) and whether a human should review the copy. */
   language?: string;
   needs_human_review?: boolean;
+  background_review?: {
+    verdict: "accepted" | "rejected" | "needs_review";
+    defects: string[];
+  } | null;
+  creative_copy?: PosterCopyChanges | null;
   metadata_?: {
     visual_url?: string;
     [key: string]: any;
@@ -806,6 +823,8 @@ export interface BrandKitInfo {
   partner_logo?: string;
   product?: string;
   product_cutout?: string;
+  screenshot?: string;
+  approved_background?: string;
   map_image?: string;
   font_regular?: string;
   font_bold?: string;
@@ -825,6 +844,8 @@ export interface BrandKitInfo {
 export const BRAND_ASSET_SLOTS = [
   { key: "logo",           label: "Brand logo",     hint: "Shown in the header band" },
   { key: "partner_logo",   label: "Partner logo",   hint: "Optional second logo, header right" },
+  { key: "screenshot", label: "Software screenshot", hint: "Use the actual interface in art-directed posters" },
+  { key: "approved_background", label: "Approved background", hint: "A ready-to-use business or property photo" },
   { key: "product_cutout", label: "Product cutout", hint: "Transparent PNG — unlocks the brochure layout" },
   { key: "product",        label: "Product photo",  hint: "Used as the hero if no cutout is set" },
   { key: "map_image",      label: "Map / location", hint: "Thumbnail in the contact footer" },

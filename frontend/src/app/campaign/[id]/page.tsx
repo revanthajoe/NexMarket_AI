@@ -835,6 +835,8 @@ function PosterTab({ posters, evaluations, selectedPosterId, onSelect, feedback,
             {([
               { type: "logo",           label: "Brand Logo",      hint: "header band" },
               { type: "partner_logo",   label: "Partner Logo",    hint: "optional, header right" },
+              { type: "screenshot", label: "Software Screenshot", hint: "actual interface for art direction" },
+              { type: "approved_background", label: "Approved Background", hint: "ready-to-use business or property photo" },
               { type: "product_cutout", label: "Product Cutout",  hint: "transparent PNG — best hero" },
               { type: "product",        label: "Product Image",   hint: "used if no cutout" },
               { type: "map_image",      label: "Map / Location",  hint: "contact footer thumbnail" },

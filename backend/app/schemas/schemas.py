@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Annotated, Any, Dict, List, Optional
+from typing import Annotated, Any, Dict, List, Literal, Optional
 
 from pydantic import AfterValidator, BaseModel, Field, computed_field, field_validator, model_validator
 from urllib.parse import urlsplit
@@ -96,7 +96,40 @@ class CampaignPage(BaseModel):
 
 # ─── Poster ──────────────────────────────────────────────────────────────────
 
+class PosterCopyChanges(BaseModel):
+    headline: Optional[str] = Field(None, min_length=1, max_length=300)
+    subheadline: Optional[str] = Field(None, max_length=300)
+    supporting_message: Optional[str] = Field(None, max_length=300)
+    offer: Optional[str] = Field(None, min_length=1, max_length=300)
+    cta: Optional[str] = Field(None, min_length=1, max_length=120)
+
+    @field_validator("headline", "offer", "cta")
+    @classmethod
+    def required_copy_cannot_be_blank(cls, value):
+        if value is not None and not value.strip():
+            raise ValueError("Headline, offer and CTA edits cannot be blank")
+        return value
+
+
+class PosterRevisionRequest(PosterCopyChanges):
+    model_config = {"extra": "forbid"}
+
+    layout: Optional[Literal["hero_focused", "offer_focused", "lifestyle", "minimal", "split_visual"]] = None
+    visual_style: Optional[str] = Field(None, min_length=1, max_length=200)
+    background: Optional[str] = Field(None, min_length=1, max_length=300)
+
+    @field_validator("visual_style", "background")
+    @classmethod
+    def art_direction_cannot_be_blank(cls, value):
+        if value is not None and not value.strip():
+            raise ValueError("Visual direction cannot be blank")
+        return value
+
+
 class PosterGenerateRequest(BaseModel):
+    format: Optional[Literal["story", "square", "landscape"]] = None
+    platform: Optional[Literal["instagram", "facebook", "telegram", "whatsapp"]] = None
+    copy_overrides: Optional[PosterCopyChanges] = Field(None, alias="copy")
     campaign_id: str
     variations: int = Field(1, ge=1, le=4)
     style_override: Optional[str] = None
@@ -138,6 +171,23 @@ class PosterRead(BaseModel):
     @property
     def language(self) -> Optional[str]:
         return (self.metadata_ or {}).get("language")
+
+    @computed_field
+    @property
+    def creative_copy(self) -> Optional[dict[str, str]]:
+        spec = (self.metadata_ or {}).get("creative_spec")
+        if not spec:
+            return None
+        return {key: spec[key] for key in ("headline", "subheadline", "supporting_message", "offer", "cta")
+                if key in spec}
+
+    @computed_field
+    @property
+    def background_review(self) -> Optional[dict[str, Any]]:
+        value = (self.metadata_ or {}).get("background_evaluation")
+        if not value:
+            return None
+        return {"verdict": value["verdict"], "defects": value["defects"]}
 
     @computed_field  # type: ignore[prop-decorator]
     @property

@@ -83,6 +83,7 @@ services:
       - "8000:8000"
     volumes:
       - poster_assets:/app/assets/posters
+      - poster_creative_assets:/app/assets/poster_creative_assets
       - ml_data:/app/ml
       - hf_cache:/root/.cache/huggingface
     depends_on:
@@ -109,6 +110,7 @@ services:
     env_file: *backend-env-file
     volumes:
       - poster_assets:/app/assets/posters
+      - poster_creative_assets:/app/assets/poster_creative_assets
       - ml_data:/app/ml
     depends_on:
       backend:
@@ -196,6 +198,7 @@ services:
 volumes:
   postgres_data:
   poster_assets:
+  poster_creative_assets:
   n8n_data:
   ml_data:
   hf_cache:

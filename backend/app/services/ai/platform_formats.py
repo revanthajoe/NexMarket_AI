@@ -6,8 +6,8 @@ Provides the correct resolution, aspect ratio, and safe margins
 for each supported social platform / content type.
 """
 from __future__ import annotations
-from dataclasses import dataclass, field
-from typing import Optional
+from dataclasses import dataclass, replace
+
 
 
 @dataclass
@@ -64,6 +64,26 @@ def get_format(platform: str, content_type: str = "feed") -> PosterFormat:
     plat_formats = _FORMATS.get(platform, {})
     fmt = plat_formats.get(content_type) or plat_formats.get("feed")
     return fmt or _DEFAULT_FORMAT
+
+
+# Explicit compact exports keep the historical platform defaults intact.
+_EXPORTS = {
+    "story": PosterFormat("", "story", 540, 960, "9:16", sdxl_width=576, sdxl_height=1024),
+    "square": PosterFormat("", "square", 600, 600, "1:1"),
+    "landscape": PosterFormat("", "landscape", 640, 360, "16:9", sdxl_width=1024, sdxl_height=576),
+}
+
+
+def resolve_export(platform: str, preset: str | None, previous_size: str | None = None) -> PosterFormat:
+    if preset is not None:
+        if preset not in _EXPORTS:
+            raise ValueError(f"Unsupported poster format: {preset}")
+        return replace(_EXPORTS[preset], platform=platform)
+    if previous_size:
+        for fmt in _FORMATS.get(platform, {}).values():
+            if previous_size == f"{fmt.width}x{fmt.height}":
+                return fmt
+    return get_format(platform)
 
 
 def all_platforms() -> list[str]:

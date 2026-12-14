@@ -10,12 +10,15 @@ services:
     volumes:
       - ../backend:/app
       - poster_assets:/app/assets/posters
+      - poster_creative_assets:/app/assets/poster_creative_assets
     command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 
   worker:
     volumes:
       - ../backend:/app
       - poster_assets:/app/assets/posters
+      - poster_creative_assets:/app/assets/poster_creative_assets
 
 volumes:
   poster_assets:
+  poster_creative_assets:
