@@ -8,6 +8,6 @@
 #
 # Versions are the ones torch 2.1.2+cu121 itself is built against (CUDA 12.1). Installed with --no-deps, so every
 # library needed is listed explicitly (cuSPARSE itself needs nvJitLink).
-nvidia-cuda-runtime-cu12==12.1.105
-nvidia-cusparse-cu12==12.1.0.106
-nvidia-nvjitlink-cu12==12.1.105
+nvidia-cuda-runtime-cu12==12.9.79
+nvidia-cusparse-cu12==12.5.10.65
+nvidia-nvjitlink-cu12==12.9.86
