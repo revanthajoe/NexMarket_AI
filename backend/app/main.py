@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
@@ -182,23 +182,26 @@ app.add_middleware(
 import os
 os.makedirs(settings.POSTER_UPLOAD_DIR, exist_ok=True)
 
-@app.api_route("/api/v1/poster-media/{name}", methods=["GET", "HEAD"])
-@app.api_route("/static/posters/{name}", methods=["GET", "HEAD"], include_in_schema=False)
-async def read_poster_media(name: str, request: Request):
-    if request.url.path.startswith("/static/posters/"):
-        query = request.query_params
-        # The ASGI server builds its access log from this scope.
-        request.scope["query_string"] = b""
-        if not valid_media_grant(
-            settings.APP_API_KEY, name, query.get("expires", ""), query.get("signature", ""),
-        ):
-            raise HTTPException(status_code=404, detail="Poster media not found")
-    else:
-        await require_app_api_key(request.headers.get("x-app-api-key"), request.headers.get("authorization"))
+def poster_media_response(name: str) -> FileResponse:
     path = poster_file(settings.POSTER_UPLOAD_DIR, name)
     if path is None:
         raise HTTPException(status_code=404, detail="Poster media not found")
     return FileResponse(path, headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
+
+
+@app.api_route("/api/v1/poster-media/{name}", methods=["GET", "HEAD"], dependencies=[Depends(require_app_api_key)])
+async def read_poster_media(name: str):
+    return poster_media_response(name)
+
+
+@app.api_route("/static/posters/{name}", methods=["GET", "HEAD"], include_in_schema=False)
+async def read_delivery_media(name: str, request: Request):
+    query = request.query_params
+    # The ASGI server builds its access log from this scope.
+    request.scope["query_string"] = b""
+    if not valid_media_grant(settings.APP_API_KEY, name, query.get("expires", ""), query.get("signature", "")):
+        raise HTTPException(status_code=404, detail="Poster media not found")
+    return poster_media_response(name)
 
 # ── API Routers ───────────────────────────────────────────────────────────────
 PREFIX = "/api/v1"

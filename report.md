@@ -1,5 +1,21 @@
 # NexMarket AI — Project Report
 
+## Private poster media and Docker GPU retest
+
+Drafts and revisions are served through the owner-session proxy. The API and
+the optional tunnel require a short-lived, file-specific delivery grant on
+public media URLs. Live provider delivery still needs connected-account testing.
+
+Two Docker cycles completed on the RTX 3050 6 GB with 16 GB host RAM. Both
+generated Qwen copy and SDXL artwork, checked authenticated media access,
+scored with Qwen-VL, revised the poster and completed a mock Telegram post.
+Each model unloaded before the next one loaded, and both cycles ended with
+zero loaded services. SDXL took 105.7 and 102.7 seconds for 600 × 600 output.
+The sampled GPU peak was 5,808 MiB. Peak Python RSS was 7,219 MiB, and
+available host memory fell to 460 MiB. This was a single-process run with
+disposable SQLite on the existing CUDA image using mounted source and
+cached models. A clean CUDA build stalled downloading the Torch wheel.
+
 ## 30 December 2026 stabilization
 
 The product direction is poster-first. Campaigns supply the brief and brand assets. The poster studio is responsible for editable copy, protected product framing, export, and review. Publishing and analytics follow creative approval.
