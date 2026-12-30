@@ -36,7 +36,7 @@ dill==0.4.1
 distro==1.9.0
 executing==2.2.1
 fastapi==0.141.1
-filelock==3.32.3
+filelock==4.7.0
 flatbuffers==25.12.19
 freetype-py==2.5.1
 frozenlist==1.8.0
