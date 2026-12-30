@@ -259,7 +259,18 @@ async def test_lead_prediction(client):
 # ── Ad Copy ───────────────────────────────────────────────────────────────────
 
 @pytest.mark.asyncio
-async def test_adcopy_generate(client):
+@pytest.mark.parametrize("real_model", [False, pytest.param(True, marks=pytest.mark.heavy)])
+async def test_adcopy_generate(client, monkeypatch, real_model):
+    if not real_model:
+        from app.services.ai import text_provider
+
+        async def fixture_copy(_system, _user):
+            return {
+                "instagram": {"headline": "Summer sale", "body": "Save on the summer collection."},
+                "telegram": {"headline": "Summer sale", "body": "Explore this week's offer."},
+            }
+
+        monkeypatch.setattr(text_provider, "generate_marketing_json", fixture_copy)
     cr = await client.post("/api/v1/campaigns/", json=CAMPAIGN_PAYLOAD)
     cid = cr.json()["id"]
 
@@ -279,6 +290,8 @@ async def test_adcopy_generate(client):
     for c in copies:
         assert c["body"]
         assert c["campaign_id"] == cid
+        if not real_model:
+            assert c["source_type"] == "PREDICTED"
 
 
 @pytest.mark.asyncio
