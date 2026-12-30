@@ -20,6 +20,7 @@ logger = get_logger(__name__)
 
 async def run(stop: asyncio.Event | None = None) -> None:
     """Run the worker loops until cancelled or `stop` is set."""
+    from app.db.schema import require_postgres_schema
     from app.db.session import AsyncSessionLocal
     from app.services.posting.posting_service import social_posting_service
     from app.services.posting.worker import start_worker
@@ -27,6 +28,8 @@ async def run(stop: asyncio.Event | None = None) -> None:
     if not settings.SCHEDULER_ENABLED:
         logger.info("posting_worker_disabled")
         return
+
+    await require_postgres_schema()
 
     async with AsyncSessionLocal() as db:
         await social_posting_service.fail_unavailable_live_posts(db)

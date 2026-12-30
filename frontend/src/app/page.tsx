@@ -1,21 +1,10 @@
 import Link from "next/link";
 import { Greeting } from "@/components/dashboard/Greeting";
 import { Megaphone, Plus, TrendingUp, Zap, Target, ImageIcon, Users, Bot, Twitter, Facebook, Instagram, ChevronRight, ChevronLeft } from "lucide-react";
-import dynamic from "next/dynamic";
+import { EngagementChart, InsightsPieChart } from "@/components/dashboard/DashboardCharts";
 import { DashboardStats } from "@/components/dashboard/DashboardStats";
 import { RecentCampaigns } from "@/components/dashboard/RecentCampaigns";
 import { GeneratedPostersCarousel } from "@/components/dashboard/GeneratedPostersCarousel";
-
-// Dynamically import the heavy Recharts charts — SSR disabled, shown only client-side
-const EngagementChart = dynamic(
-  () => import("@/components/charts/EngagementChart").then((m) => m.EngagementChart),
-  { ssr: false, loading: () => <div className="h-[240px] shimmer rounded-xl" /> }
-);
-
-const InsightsPieChart = dynamic(
-  () => import("@/components/charts/InsightsPieChart").then((m) => m.InsightsPieChart),
-  { ssr: false, loading: () => <div className="h-[200px] shimmer rounded-xl" /> }
-);
 
 const QUICK_ACTIONS = [
   { href: "/poster",       label: "Generate Poster",     icon: ImageIcon,  bg: "bg-cyan-50",     text: "text-cyan-600" },

@@ -19,11 +19,10 @@ relative to its new location, not copied as-is.
 
 Inter-container communication uses Docker service names, not `localhost`:
 the backend's `DATABASE_URL`/`SYNC_DATABASE_URL` point at `postgres:5432`,
-not `localhost:5432`. The one exception is the **frontend's**
-`NEXT_PUBLIC_API_URL=http://localhost:8000/api/v1` — that's intentional, since
-`NEXT_PUBLIC_*` variables are consumed by the *browser*, not by another
-container, and the browser reaches the backend through its published port on
-the host, not through the Docker network.
+not `localhost:5432`. The browser uses `NEXT_PUBLIC_API_URL=/api/backend`.
+The frontend validates the owner session before forwarding to the API on
+`BACKEND_API_URL=http://backend:8000`. Set `NEXT_PUBLIC_MEDIA_ORIGIN` to the
+browser-reachable origin that serves poster media.
 
 ### Environment variables the backend service needs
 

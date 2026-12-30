@@ -1,13 +1,14 @@
 "use client";
 
 import { HumanReviewNotice } from "@/components/ui/HumanReviewNotice";
+import Link from "next/link";
 import { humanReview, languageLabel } from "@/lib/humanReview";
 import { parseApiDate } from "@/lib/datetime";
 import { useEffect, useState } from "react";
 import toast from "react-hot-toast";
 import { Loader2, Image as ImageIcon, Zap, Star } from "lucide-react";
 import { api, Campaign, Poster, PosterEvaluation } from "@/lib/api";
-import type { PosterCopyChanges, PosterFormatPreset, PosterPlatform, PosterRevision } from "@/lib/api";
+import type { PosterCopyChanges, PosterFormatPreset, PosterPlatform, PosterRevision, PosterVisualSource } from "@/lib/api";
 import { getPosterImageUrl, isMockPoster } from "@/lib/poster";
 import { LANGUAGES } from "@/lib/api";
 
@@ -93,6 +94,7 @@ export default function PosterGalleryPage() {
   const [campaigns, setCampaigns] = useState<Campaign[]>([]);
   const [platform, setPlatform] = useState<PosterPlatform | "">("");
   const [format, setFormat] = useState<PosterFormatPreset | "">("");
+  const [visualSource, setVisualSource] = useState<PosterVisualSource>("auto");
   const [draftCopy, setDraftCopy] = useState<PosterCopyChanges>({});
   const [editingPoster, setEditingPoster] = useState<string | null>(null);
   const [revision, setRevision] = useState<PosterRevision>({});
@@ -169,9 +171,12 @@ export default function PosterGalleryPage() {
     setGenerating(true);
     try {
       const copy = Object.fromEntries(Object.entries(draftCopy).filter(([, value]) => value.trim()));
-      const newPosters = format || platform || Object.keys(copy).length
-        ? await api.posters.generate(selectedCampaign, 1, language, format || undefined, copy, platform || undefined)
-        : await api.posters.generate(selectedCampaign, 1, language);
+      const options = [format || undefined, copy, platform || undefined] as const;
+      const newPosters = visualSource !== "auto"
+        ? await api.posters.generate(selectedCampaign, 1, language, ...options, visualSource)
+        : format || platform || Object.keys(copy).length
+          ? await api.posters.generate(selectedCampaign, 1, language, ...options)
+          : await api.posters.generate(selectedCampaign, 1, language);
       setPosters((prev) => [...newPosters, ...prev]);
       toast.success("Poster generated successfully");
     } catch (err: unknown) {
@@ -203,7 +208,7 @@ export default function PosterGalleryPage() {
             Creative Poster Studio
           </h1>
           <p className="text-slate-500 mt-1.5 text-sm">
-            Generate, evaluate, and manage AI marketing visuals via SDXL
+            Create and revise campaign posters with brand assets or SDXL artwork.
           </p>
         </div>
       </div>
@@ -270,6 +275,16 @@ export default function PosterGalleryPage() {
             <option value="landscape">Landscape (640 ? 360)</option>
           </select>
         </label>
+        <label className="block text-sm mt-3">
+          Visual source
+          <select className="input-dark w-full" value={visualSource}
+            onChange={(event) => setVisualSource(event.target.value as PosterVisualSource)}>
+            <option value="auto">Prefer brand assets</option>
+            <option value="asset">Use brand assets only</option>
+            <option value="generate">Generate artwork with SDXL</option>
+          </select>
+        </label>
+        {selectedCampaign && <Link className="text-sm underline" href={`/campaign/${selectedCampaign}`}>Manage campaign brand assets</Link>}
         <details className="mt-3">
           <summary>Customize poster copy</summary>
           <PosterCopyInputs values={draftCopy} onChange={setDraftCopy} />
@@ -365,6 +380,21 @@ export default function PosterGalleryPage() {
                             <option value="lifestyle">Centered text</option>
                           </select>
                         </label>
+                        <label className="flex items-center gap-2 text-sm">
+                          <input type="checkbox" checked={revision.use_latest_logo ?? false}
+                            onChange={(event) => setRevision({ ...revision, use_latest_logo: event.target.checked ? true : undefined })} />
+                          Use current brand kit logo
+                        </label>
+                        <label className="block text-sm">
+                          Export format
+                          <select className="input-dark w-full" value={revision.format ?? ""}
+                            onChange={(event) => setRevision({ ...revision, format: (event.target.value || undefined) as PosterFormatPreset | undefined })}>
+                            <option value="">Keep current format</option>
+                            <option value="story">Portrait story</option>
+                            <option value="square">Square feed</option>
+                            <option value="landscape">Landscape</option>
+                          </select>
+                        </label>
                         <label className="block text-sm">
                           New visual style
                           <input className="input-dark w-full" maxLength={200} value={revision.visual_style ?? ""}
@@ -391,6 +421,9 @@ export default function PosterGalleryPage() {
 
                   {p.background_review?.verdict === "needs_review" && (
                     <p className="text-xs text-amber-700">Background needs review</p>
+                  )}
+                  {p.visual_source === "text_only" && (
+                    <p className="text-xs text-amber-700">Text-only draft. Add a visual for the final export.</p>
                   )}
                   {!ev ? (
                     <button

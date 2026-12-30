@@ -6,9 +6,8 @@
 import { SESSION_EXPIRED_MESSAGE } from "@/lib/resilience";
 
 const configuredApiUrl = process.env.NEXT_PUBLIC_API_URL;
-let activeBase = (configuredApiUrl || "http://127.0.0.1:8000/api/v1")
+const activeBase = (configuredApiUrl || "/api/backend")
   .replace(/^http:\/\/localhost(?=:)/, "http://127.0.0.1");
-const FALLBACK_PORTS = [8000, 8001, 8003, 8004, 8005];
 
 const REQUEST_TIMEOUT_MS = 30_000;
 const MODEL_REQUEST_TIMEOUT_MS = 180_000;
@@ -73,7 +72,9 @@ async function req<T>(
     const promise = rawReq<T>(path, options, timeoutMs);
     getCache.set(path, { at: Date.now(), promise });
     // A failed request must not be served from cache on the next call.
-    promise.catch(() => getCache.delete(path));
+    promise.catch(() => {
+      if (getCache.get(path)?.promise === promise) getCache.delete(path);
+    });
     return promise;
   }
 
@@ -100,75 +101,20 @@ async function rawReqWithController<T>(
   options: RequestInit,
   controller: AbortController,
 ): Promise<T> {
-  let res: Response | null = null;
-  let fetchError: unknown = null;
-
-  // Fault tolerance: Automatically scan common ports if local backend shifts
-  if (activeBase.match(/(localhost|127\.0\.0\.1):\d+/)) {
-    const currentPortMatch = activeBase.match(/(?:localhost|127\.0\.0\.1):(\d+)/);
-    const currentPort = currentPortMatch ? parseInt(currentPortMatch[1]) : 8000;
-    
-    // Always try the known active port first, then fallbacks
-    const portsToTry = [...new Set([currentPort, ...FALLBACK_PORTS])];
-
-    for (const port of portsToTry) {
-      const testBase = activeBase.replace(/(localhost|127\.0\.0\.1):\d+/, `$1:${port}`);
-      const isFormData = options.body && typeof (options.body as any).append === "function";
-      
-      // We must completely omit Content-Type for FormData so the browser sets the boundary
-      const customHeaders: Record<string, string> = { ...(options.headers as Record<string, string>) };
-      if (!isFormData) {
-        customHeaders["Content-Type"] = "application/json";
-      } else {
-        delete customHeaders["Content-Type"];
-      }
-
-      const fetchOpts = {
-        ...options,
-        headers: customHeaders,
-        signal: controller.signal,
-      };
-
-      try {
-        res = await fetch(`${testBase}${path}`, fetchOpts);
-
-        // Request connected! Update activeBase so future requests are fast
-        activeBase = testBase;
-        fetchError = null;
-        break;
-      } catch (err: unknown) {
-        fetchError = err; // Connection refused, try next port
-      }
-    }
-  } else {
-    try {
-      const isFormData = options.body && typeof (options.body as any).append === "function";
-      
-      const customHeaders: Record<string, string> = { ...(options.headers as Record<string, string>) };
-      if (!isFormData) {
-        customHeaders["Content-Type"] = "application/json";
-      } else {
-        delete customHeaders["Content-Type"];
-      }
-
-      const fetchOpts = {
-        ...options,
-        headers: customHeaders,
-        signal: controller.signal,
-      };
-
-      res = await fetch(`${activeBase}${path}`, fetchOpts);
-    } catch (err: unknown) {
-      fetchError = err;
-    }
+  let res: Response;
+  const headers = new Headers(options.headers);
+  if (options.body instanceof FormData) {
+    headers.delete("Content-Type");
+  } else if (options.body && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
   }
-
-  if (fetchError || !res) {
-    const isTimeout = fetchError instanceof DOMException && fetchError.name === "AbortError";
-    throw new Error(isTimeout
+  try {
+    res = await fetch(`${activeBase}${path}`, { ...options, headers, signal: controller.signal });
+  } catch (error) {
+    const timedOut = error instanceof DOMException && error.name === "AbortError";
+    throw new Error(timedOut
       ? "Request timed out. Please ensure the backend is running."
-      : "Failed to connect to the backend. Please ensure uvicorn is running."
-    );
+      : "Failed to connect to the backend. Please ensure uvicorn is running.");
   }
 
   if (res.status === 401 && activeBase.startsWith("/") && typeof window !== "undefined") {
@@ -272,10 +218,10 @@ export const api = {
       req<PosterEvaluation[]>(`/posters/${poster_id}/evaluations`),
     getFeedback: (poster_id: string) =>
       req<PosterFeedback[]>(`/posters/${poster_id}/feedback`),
-    generate: (campaign_id: string, variations = 1, language?: string, format?: PosterFormatPreset, copy?: PosterCopyChanges, platform?: PosterPlatform) =>
+    generate: (campaign_id: string, variations = 1, language?: string, format?: PosterFormatPreset, copy?: PosterCopyChanges, platform?: PosterPlatform, visual_source?: PosterVisualSource) =>
       req<Poster[]>("/posters/generate", {
         method: "POST",
-        body: JSON.stringify({ campaign_id, variations, language, format, copy, platform }),
+        body: JSON.stringify({ campaign_id, variations, language, format, copy, platform, visual_source }),
       }, AI_REQUEST_TIMEOUT_MS),
     regenerate: (poster_id: string, changes?: PosterRevision) =>
       req<Poster>(`/posters/${poster_id}/regenerate`, {
@@ -462,9 +408,12 @@ export interface CampaignCreate {
 }
 
 export type PosterPlatform = "instagram" | "facebook" | "telegram" | "whatsapp";
+export type PosterVisualSource = "auto" | "asset" | "generate";
 export type PosterFormatPreset = "story" | "square" | "landscape";
 export type PosterCopyChanges = Partial<Record<"headline" | "subheadline" | "offer" | "supporting_message" | "cta", string>>;
 export type PosterRevision = PosterCopyChanges & {
+  use_latest_logo?: true;
+  format?: PosterFormatPreset;
   layout?: "hero_focused" | "offer_focused" | "lifestyle" | "minimal" | "split_visual";
   visual_style?: string;
   background?: string;
@@ -478,6 +427,7 @@ export interface Poster {
   prompt_used?: string;
   provider: string;
   variation_index: number;
+  visual_source?: "asset" | "generate" | "text_only" | null;
   version: number;
   generation_reason?: string;
   improvement_instruction?: string;

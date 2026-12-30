@@ -32,9 +32,7 @@ from app.core.config import settings
 
 # ── Engine kwargs ─────────────────────────────────────────────────────────────
 
-engine_kwargs: dict = {
-    "echo": settings.APP_ENV == "development",
-}
+engine_kwargs: dict = {"hide_parameters": True}
 
 if settings.is_sqlite:
     # NullPool: every connection is created fresh and closed immediately.

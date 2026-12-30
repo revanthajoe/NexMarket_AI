@@ -21,6 +21,7 @@ import logging
 import threading
 from typing import List, Optional
 
+from ai.executor import run_blocking, settle
 from ai.gpu_guard import GpuGuard, gpu_guard
 from ai.model_manager import model_manager
 from ai.optimization.bandit_service import bandit_service
@@ -38,6 +39,13 @@ class InferenceManager:
     # 1. POSTER GENERATION (priority 1 — SDXL)
     # ─────────────────────────────────────────────────────────────────────────
 
+    def __init__(self) -> None:
+        self._evaluations: set[asyncio.Task] = set()
+
+    async def drain(self) -> None:
+        if self._evaluations:
+            await asyncio.gather(*tuple(self._evaluations), return_exceptions=True)
+
     async def generate_poster(
         self,
         prompt: str,
@@ -51,28 +59,18 @@ class InferenceManager:
         model_version_id: Optional[str] = None,
     ) -> dict:
         """Generate one marketing poster image with SDXL."""
-        async with _sdxl_serial.slot("sdxl"), gpu_guard.slot("sdxl"), model_manager.session(
-            "sdxl",
-            runtime_config={"lora_path": lora_path, "model_version_id": model_version_id},
-        ) as svc:
-            loop = asyncio.get_event_loop()
-            inference = loop.run_in_executor(
-                None, lambda: svc.generate(prompt, product_name, variation, negative_prompt, width, height, seed)
-            )
+        from torch.cuda import OutOfMemoryError
+
+        async with _sdxl_serial.slot("sdxl"), gpu_guard.slot("sdxl"):
             try:
-                return await asyncio.shield(inference)
-            except asyncio.CancelledError:
-                # Cancelling the waiter does not stop CUDA work in the worker
-                # thread. Keep the model lease and SDXL slot until it exits.
-                while not inference.done():
-                    try:
-                        await asyncio.shield(inference)
-                    except asyncio.CancelledError:
-                        continue
-                    except Exception:
-                        break
-                if not inference.cancelled():
-                    inference.exception()
+                async with model_manager.session(
+                    "sdxl", runtime_config={"lora_path": lora_path, "model_version_id": model_version_id},
+                ) as svc:
+                    return await run_blocking(
+                        svc.generate, prompt, product_name, variation, negative_prompt, width, height, seed,
+                    )
+            except OutOfMemoryError:
+                await model_manager.discard("sdxl")
                 raise
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -85,42 +83,52 @@ class InferenceManager:
         system_prompt: str,
         user_prompt: str,
     ) -> dict:
-        """Evaluate a poster image using Qwen2.5-VL-3B-Instruct, bounded in time.
-
-        The decode loop enforces its own per-attempt and total deadlines. This adds an outer guard so
-        the request still returns if the worker lags (e.g. a slow prefill): on expiry the loop is told
-        to stop via a cancel flag and given a short grace period to finish. The GPU slot is only
-        released after the thread has stopped (or the grace period is over), never while it is still
-        generating, so a lagging evaluation cannot overlap another GPU job.
-        """
+        """Bound the response time while the evaluation task owns the worker and GPU lease."""
         from ai.vision.evaluation_schema import REASON_TIMEOUT, unscored_evaluation
         from ai.vision.qwen_vl_service import _limits
 
         _, _, total = _limits()
         hard_limit, grace = total + 20.0, 20.0
-        async with gpu_guard.slot("qwen_vl"), model_manager.session("qwen_vl") as svc:
-            loop = asyncio.get_running_loop()
-            cancel = threading.Event()
-            fut = loop.run_in_executor(
-                None, lambda: svc.evaluate(image_url, system_prompt, user_prompt, cancel=cancel)
-            )
-            try:
-                return await asyncio.wait_for(asyncio.shield(fut), timeout=hard_limit)
-            except asyncio.CancelledError:
-                cancel.set()   # client went away: stop the decode loop so the slot is not held for minutes
-                raise
-            except asyncio.TimeoutError:
-                logger.error("qwen_vl hard_timeout after %.0fs; stopping the decode loop", hard_limit)
-                cancel.set()
-                try:
-                    await asyncio.wait_for(asyncio.shield(fut), timeout=grace)
-                except Exception:
-                    logger.error("qwen_vl worker still running %.0fs after cancel; releasing the slot", grace)
-                return unscored_evaluation(REASON_TIMEOUT)
+        loop = asyncio.get_running_loop()
+        cancel = threading.Event()
+        response: asyncio.Future = loop.create_future()
 
-    # ─────────────────────────────────────────────────────────────────────────
-    # 3. ADVERTISEMENT GENERATION (priority 3 — Qwen2.5-3B)
-    # ─────────────────────────────────────────────────────────────────────────
+        async def evaluate() -> None:
+            try:
+                async with gpu_guard.slot("qwen_vl"), model_manager.session("qwen_vl") as svc:
+                    worker = loop.run_in_executor(
+                        None, lambda: svc.evaluate(image_url, system_prompt, user_prompt, cancel=cancel)
+                    )
+                    try:
+                        result = await asyncio.wait_for(asyncio.shield(worker), timeout=hard_limit)
+                    except TimeoutError:
+                        cancel.set()
+                        result = unscored_evaluation(REASON_TIMEOUT)
+                        try:
+                            await asyncio.wait_for(asyncio.shield(worker), timeout=grace)
+                        except TimeoutError:
+                            logger.error("qwen_vl remains busy after timeout; retaining its GPU lease")
+                            if not response.done():
+                                response.set_result(result)
+                        except Exception:
+                            logger.exception("qwen_vl worker failed after evaluation timeout")
+                    finally:
+                        await settle(worker)
+                if not response.done():
+                    response.set_result(result)
+            except Exception as exc:
+                if not response.done():
+                    response.set_exception(exc)
+
+        owner = asyncio.create_task(evaluate(), name="qwen-vl-evaluation")
+        self._evaluations.add(owner)
+        owner.add_done_callback(self._evaluations.discard)
+        try:
+            return await response
+        except asyncio.CancelledError:
+            cancel.set()
+            owner.cancel()
+            raise
 
     async def generate_ad_copy(
         self,
@@ -130,10 +138,7 @@ class InferenceManager:
     ) -> dict:
         """Generate platform-specific ad copy with Qwen2.5-3B-Instruct."""
         async with gpu_guard.slot("qwen_llm"), model_manager.session("qwen_llm") as svc:
-            loop = asyncio.get_event_loop()
-            return await loop.run_in_executor(
-                None, lambda: svc.generate_json(system_prompt, user_prompt, temperature)
-            )
+            return await run_blocking(svc.generate_json, system_prompt, user_prompt, temperature)
 
     async def generate_visual_spec(
         self,
@@ -143,10 +148,7 @@ class InferenceManager:
     ) -> dict:
         """Generate structured visual spec with Qwen2.5-3B-Instruct."""
         async with gpu_guard.slot("qwen_llm"), model_manager.session("qwen_llm") as svc:
-            loop = asyncio.get_event_loop()
-            return await loop.run_in_executor(
-                None, lambda: svc.generate_json(system_prompt, user_prompt, temperature)
-            )
+            return await run_blocking(svc.generate_json, system_prompt, user_prompt, temperature)
 
     # ─────────────────────────────────────────────────────────────────────────
     # 4. SENTIMENT ANALYSIS (priority 4 — DistilBERT)
@@ -155,8 +157,7 @@ class InferenceManager:
     async def analyze_sentiment(self, texts: List[str]) -> List[dict]:
         """Classify sentiment for a list of texts with DistilBERT."""
         async with model_manager.session("distilbert") as svc:
-            loop = asyncio.get_event_loop()
-            return await loop.run_in_executor(None, lambda: svc.analyze(texts))
+            return await run_blocking(svc.analyze, texts)
 
     # ─────────────────────────────────────────────────────────────────────────
     # 5. LEAD PREDICTION (priority 5 — XGBoost)
@@ -175,13 +176,9 @@ class InferenceManager:
     ) -> dict:
         """Score a lead with XGBoost."""
         async with model_manager.session("xgboost") as svc:
-            loop = asyncio.get_event_loop()
-            return await loop.run_in_executor(
-                None,
-                lambda: svc.predict(
-                    clicks, views, time_spent_seconds, prior_purchases,
-                    source_platform, device, age_group, location_tier,
-                ),
+            return await run_blocking(
+                svc.predict, clicks, views, time_spent_seconds, prior_purchases,
+                source_platform, device, age_group, location_tier,
             )
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -198,10 +195,7 @@ class InferenceManager:
         history = np.array(history_array, dtype=np.float32)
 
         async with model_manager.session("lstm") as svc:
-            loop = asyncio.get_event_loop()
-            return await loop.run_in_executor(
-                None, lambda: svc.forecast(history, horizon_days)
-            )
+            return await run_blocking(svc.forecast, history, horizon_days)
 
     # ─────────────────────────────────────────────────────────────────────────
     # 7. CAMPAIGN OPTIMIZATION (Thompson Sampling — no GPU)

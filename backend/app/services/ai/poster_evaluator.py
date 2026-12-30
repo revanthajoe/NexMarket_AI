@@ -9,7 +9,8 @@ expected by the API endpoint and ORM model.
 """
 from __future__ import annotations
 
-import logging
+from pathlib import Path
+from urllib.parse import urlsplit
 
 from ai.gpu_guard import GpuBusyError
 from ai.vision.evaluation_schema import REASON_UNAVAILABLE, unscored_evaluation, validate_evaluation
@@ -36,6 +37,20 @@ class PosterEvaluatorService:
                 build_vision_evaluation_prompt,
             )
             user_prompt = build_vision_evaluation_prompt(context)
+
+            # Generated URLs are also used by browsers and social services. Read
+            # our own static poster from disk so internal inference needs no DNS
+            # or access to the browser-facing URL.
+            static = urlsplit(settings.STATIC_BASE_URL)
+            image = urlsplit(image_url)
+            prefix = f"{static.path.rstrip('/')}/posters/"
+            if image.netloc == static.netloc and image.scheme == static.scheme and image.path.startswith(prefix):
+                filename = image.path[len(prefix):]
+                root = Path(settings.POSTER_UPLOAD_DIR).resolve()
+                local = (root / filename).resolve()
+                if local.parent != root or not local.is_file():
+                    return self.normalize(unscored_evaluation(REASON_UNAVAILABLE))
+                image_url = str(local)
 
             from ai.inference_manager import inference_manager
             raw = await inference_manager.evaluate_poster(

@@ -6,6 +6,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Optional
 
+import numpy as np
 from PIL import Image, ImageFilter, ImageOps, ImageStat, UnidentifiedImageError
 from pydantic import BaseModel, Field
 
@@ -35,10 +36,10 @@ class SourceAssets:
 
 def resolve_assets(kit, category: Category, strategy: SourceStrategy, *, reuse_path=None) -> SourceAssets:
     foreground = getattr(kit, "product_cutout_path", None)
-    if category == Category.SOFTWARE and getattr(kit, "screenshot_path", None):
-        foreground = kit.screenshot_path
-    elif not foreground and category == Category.PRODUCT:
-        foreground = getattr(kit, "product_image_path", None)
+    foreground = foreground or getattr(kit, "product_image_path", None)
+    screenshot = getattr(kit, "screenshot_path", None)
+    if screenshot and (category == Category.SOFTWARE or strategy == SourceStrategy.SCREENSHOT or not foreground):
+        foreground = screenshot
     background = None
     if strategy == SourceStrategy.APPROVED:
         background = kit.approved_background_path
@@ -83,6 +84,21 @@ def available_subject_position(layout) -> str:
     return f"subject in the {slot}, quiet {quiet} copy area"
 
 
+def layout_prompt(layout) -> str:
+    """Describe export geometry in normalized coordinates independent of SDXL size."""
+    width, height = layout.overlay.size
+
+    def percent(rect):
+        return "/".join(f"{round(value * 100 / (width if i % 2 == 0 else height))}%"
+                        for i, value in enumerate(rect))
+
+    focal = layout.asset_region or layout.focal_region
+    quiet = "; ".join(percent(rect) for rect in layout.protected_regions)
+    subject = "reserve supplied product slot" if layout.asset_region else "place focal subject within"
+    return f"{subject} {percent(focal)}; quiet regions {quiet} (left/top/right/bottom)"
+
+
+
 def save_local_background(path: Path, size: tuple[int, int], color: str, source: Optional[str] = None) -> None:
     """Use a quiet matte, or contain the authorized photo without cropping or stretching."""
     canvas = Image.new("RGB", size, color)
@@ -91,6 +107,26 @@ def save_local_background(path: Path, size: tuple[int, int], color: str, source:
             photo = ImageOps.contain(ImageOps.exif_transpose(raw).convert("RGBA"), size)
         canvas.paste(photo, ((size[0] - photo.width) // 2, (size[1] - photo.height) // 2), photo)
     canvas.save(path, format="PNG")
+
+
+def _periodic_structure_score(edges: np.ndarray) -> float:
+    """Detect repeated image structure on either axis, without counting objects."""
+    score = 0.0
+    for plane in (edges, edges.T):
+        height = plane.shape[0]
+        if plane.std() < 8:
+            continue
+        for lag in range(max(4, round(height * .07)), height // 3 + 1):
+            correlations = []
+            for offset in (lag, 2 * lag):
+                a = plane[:-offset].ravel()
+                b = plane[offset:].ravel()
+                a, b = a - a.mean(), b - b.mean()
+                scale = np.linalg.norm(a) * np.linalg.norm(b)
+                correlations.append(float(np.dot(a, b) / scale) if scale else 0.)
+            score = max(score, min(correlations))
+    return score
+
 
 
 def check_background(path, expected_size, layout, *, generated: bool, authoritative_asset=False) -> BackgroundEvaluation:
@@ -139,6 +175,21 @@ def check_background(path, expected_size, layout, *, generated: bool, authoritat
                 visual_clutter=round(clutter, 1), composition=round(placement, 1),
                 product_fidelity=100 if authoritative_asset and layout.asset is not None else None)
     defects = []
+    if generated:
+        edge_array = np.asarray(edges, dtype=np.float32)
+        luminance_detail = np.asarray(thumb, dtype=np.float32) - np.asarray(
+            thumb.filter(ImageFilter.GaussianBlur(6)), dtype=np.float32,
+        )
+        periodicity = _periodic_structure_score(luminance_detail)
+        if periodicity >= .48:
+            defects.append("periodic_structure")
+        focal = getattr(layout, "focal_region", None)
+        if focal and not authoritative_asset and whole > 6:
+            focal_rect = tuple(round(v * (edges.width / w if i % 2 == 0 else edges.height / h))
+                               for i, v in enumerate(focal))
+            focal_edges = ImageStat.Stat(edges.crop(focal_rect)).sum[0]
+            if focal_edges / max(1, float(edge_array.sum())) < .20:
+                defects.append("low_focal_edge_share")
     if text_edges > 16 and text_edges > whole * 1.20:
         defects.append("busy_copy_region")
     if whole > 23:
@@ -150,6 +201,8 @@ def check_background(path, expected_size, layout, *, generated: bool, authoritat
         verdict=Verdict.REVIEW if defects else Verdict.ACCEPTED,
         score=round(sum(values) / len(values), 1), dimensions=dims, defects=defects,
         recommended_correction=("move the subject away from the copy panel and leave a plain surface"
+                                + ("; use one continuous scene with one focal subject"
+                                   if "periodic_structure" in defects else "")
                                 if "busy_copy_region" in defects else "review artwork against the brief" if defects else ""),
         regenerate=generated and "busy_copy_region" in defects,
     )

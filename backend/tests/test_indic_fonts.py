@@ -46,15 +46,16 @@ def test_wide_poster_leaves_space_between_brand_and_tamil_headline(tmp_path, mon
     background = tmp_path / "background.png"
     final = tmp_path / "final.png"
     Image.new("RGB", (1280, 720), "black").save(background)
-    # Tag only the brand in magenta so the final raster can distinguish the
-    # brand's actual ink from the headline's actual ink, including shaped marks.
+    # Tag the two text runs so the measurement is independent of the panel colors.
     render_text = text_shaper.render_text
 
     def render_tagged(text, font_path, size, color=(255, 255, 255, 255)):
         image = render_text(text, font_path, size, color)
-        if text == "Nizho OS":
+        tag = (255, 0, 255, 0) if text == spec.brand_name else (
+            (0, 255, 0, 0) if text in spec.headline else None)
+        if tag:
             alpha = image.getchannel("A")
-            image = Image.new("RGBA", image.size, (255, 0, 255, 0))
+            image = Image.new("RGBA", image.size, tag)
             image.putalpha(alpha)
         return image
 
@@ -79,7 +80,7 @@ def test_wide_poster_leaves_space_between_brand_and_tamil_headline(tmp_path, mon
         headline_rows = [
             y for y in range(60, 300)
             if any(
-                min(pixels[x, y]) > 220
+                pixels[x, y][0] < 100 and pixels[x, y][1] > 180 and pixels[x, y][2] < 100
                 for x in range(60, 900)
             )
         ]

@@ -1,9 +1,8 @@
 # 🚀 NexMarket AI — Development Setup Guide
 
 ## Current Status
-✅ Backend running on `http://localhost:8000`
-✅ Frontend running on `http://localhost:3000`  
-✅ All dependencies installed  
+
+Local defaults are FastAPI at `http://127.0.0.1:8000` and the frontend at `http://localhost:3000`. Run `./scripts/setup-owner.ps1` from the repository root in PowerShell to set up owner login with a masked password prompt. The script writes ignored environment files and keeps the app key in sync. Use `-GeneratePassword` to store a generated password under your Windows account, and `-CopyGeneratedPassword` to retrieve it into the clipboard.
 
 ## What You Did ✨
 1. ✅ Fixed `optimization_service` import issues
@@ -61,7 +60,8 @@ LLM_PROVIDER=openai
 
 Frontend `.env.local` already created with:
 ```env
-NEXT_PUBLIC_API_URL=http://localhost:8000/api/v1
+NEXT_PUBLIC_API_URL=/api/backend
+BACKEND_API_URL=http://127.0.0.1:8000
 ```
 
 For staging/production, set strong values for `SECRET_KEY`, `N8N_API_KEY`, and
@@ -232,7 +232,12 @@ Alembic is the only schema authority. On SQLite the API runs the migrations at s
 `alembic upgrade head` from `backend/`. A legacy SQLite file created before this change is stamped if its
 schema matches the models, otherwise startup stops with instructions (delete the file to recreate it).
 
+### Brand kit storage
+
+Before recreating an existing Compose API container, copy its `/app/assets/brand_kits` directory to protected storage. The current Compose configuration shares a persistent `brand_kits` volume between the API and worker. Copy the saved directory contents into the new container's `/app/assets/brand_kits` and verify a logo and contact settings before removing the old backup.
+
 ### Login
+
 The browser talks only to the frontend (`/api/backend/*` proxy). The proxy requires the owner session and adds
 `APP_API_KEY` server-side, so the key is not in the JS bundle. For local development without a login set
 `ALLOW_INSECURE_DEV_AUTH=true` in `frontend/.env` (and in `backend/.env` for keyless backend calls).

@@ -80,7 +80,7 @@ test("owner can create and edit a campaign, then publish in mock mode", { timeou
     servers.push(api);
     await ready(`${backendOrigin}/health`, api);
     const web = start(process.execPath, ["node_modules/next/dist/bin/next", "dev", "-H", "127.0.0.1", "-p", String(frontendPort)], frontend, {
-      ADMIN_USERNAME: "browser-audit", ADMIN_PASSWORD_HASH: hash, SESSION_SECRET: randomBytes(32).toString("hex"),
+      ADMIN_USERNAME: "browser-audit", ADMIN_PASSWORD_HASH: hash.replaceAll("$", "\\$"), SESSION_SECRET: randomBytes(32).toString("hex"),
       APP_API_KEY: key, ALLOW_INSECURE_DEV_AUTH: "false", SESSION_COOKIE_SECURE: "false",
       BACKEND_API_URL: backendOrigin, NEXT_PUBLIC_API_URL: "/api/backend",
       NEXT_PUBLIC_MEDIA_ORIGIN: backendOrigin, NEXT_TELEMETRY_DISABLED: "1",
@@ -101,7 +101,12 @@ test("owner can create and edit a campaign, then publish in mock mode", { timeou
     await page.waitForLoadState("networkidle");
     await page.getByLabel("Username").fill("browser-audit");
     await page.getByLabel("Password").fill(password);
+    const signIn = page.waitForResponse((response) => response.url().endsWith("/api/auth/login"));
     await page.getByRole("button", { name: "Sign in" }).click();
+    const login = await signIn;
+    if (login.status() !== 200) {
+      assert.fail(`Sign-in returned ${login.status()}: ${await login.text()}\n${web.output()}\n${api.output()}`);
+    }
     await page.waitForURL("**/campaign/new");
     await page.getByLabel("Campaign Name").fill("Browser delivery");
     await page.getByLabel("Product / Service Name").fill("Team Planner");
@@ -115,10 +120,15 @@ test("owner can create and edit a campaign, then publish in mock mode", { timeou
     await page.getByLabel("Campaign name").fill("Edited browser delivery");
     await page.getByRole("button", { name: "Save campaign" }).click();
     await page.getByRole("heading", { name: "Edited browser delivery" }).waitFor();
+    const cid = page.url().split("/").at(-1);
+    const logo = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAMAAAADCAIAAADZSiLoAAAAE0lEQVR4nGN0rX3IAAZMEAqFBQAtsAGplisaWgAAAABJRU5ErkJggg==", "base64");
+    const uploaded = await page.request.post(`${frontendOrigin}/api/backend/brand-kit/${cid}/upload`, {
+      multipart: { asset_type: "logo", file: { name: "logo.png", mimeType: "image/png", buffer: logo } },
+    });
+    assert.equal(uploaded.status(), 200, await uploaded.text());
     await page.getByRole("button", { name: "Posting", exact: true }).click();
     await page.getByRole("button", { name: "Post Now" }).click();
     await page.getByRole("button", { name: "Confirm", exact: true }).click();
-    const cid = page.url().split("/").at(-1);
     const historyUrl = `${frontendOrigin}/api/backend/posting/campaign/${cid}`;
     let posts = [];
     for (let attempt = 0; attempt < 30; attempt++) {

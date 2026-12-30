@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "next/navigation";
+import Link from "next/link";
 import toast from "react-hot-toast";
 import dynamic from "next/dynamic";
 import {
@@ -382,9 +383,9 @@ export default function CampaignDetailPage() {
               Retry
             </button>
           )}
-          <a href="/campaign" className="btn-brand px-4 py-2 rounded-lg text-sm font-semibold">
+          <Link href="/campaign" className="btn-brand px-4 py-2 rounded-lg text-sm font-semibold">
             Back to campaigns
-          </a>
+          </Link>
         </div>
       </div>
     );

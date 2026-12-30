@@ -10,11 +10,13 @@ import asyncio
 import re
 import subprocess
 from pathlib import Path
+from io import BytesIO
 
 import httpx
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
+from PIL import Image
 
 from app.main import app
 from app.utils.filenames import safe_slug
@@ -309,13 +311,15 @@ async def test_curated_service_errors_still_surface(client, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_brand_kit_responses_hide_absolute_paths(client):
+    png = BytesIO()
+    Image.new("RGB", (4, 4), "blue").save(png, "PNG")
     cr = await client.post("/api/v1/campaigns/", json=CAMPAIGN_PAYLOAD)
     cid = cr.json()["id"]
 
     up = await client.post(
         f"/api/v1/brand-kit/{cid}/upload",
         data={"asset_type": "logo"},
-        files={"file": ("logo.png", b"\x89PNG\r\n\x1a\npayload", "image/png")},
+        files={"file": ("logo.png", png.getvalue(), "image/png")},
     )
     assert up.status_code == 200
     upload_path = up.json()["path"]

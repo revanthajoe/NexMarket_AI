@@ -84,6 +84,7 @@ async def generate_posters(
                 variation=i,
                 seed=(payload.seed + i) if payload.seed is not None else None,
                 language=payload.language,
+                **({"visual_source": payload.visual_source} if settings.IMAGE_PROVIDER == "local" else {}),
                 **({"format_preset": payload.format} if payload.format else {}),
                 **({"copy_changes": payload.copy_overrides.model_dump(exclude_none=True)} if payload.copy_overrides else {}),
                 sdxl_model_version_id=sdxl_model_version_id,
@@ -319,7 +320,7 @@ async def regenerate_poster(
             platform=source_metadata.get("platform") or campaign.preferred_platform or "instagram",
             campaign_id=campaign.id,
             language=source_metadata.get("language"),
-            format_preset=source_metadata.get("format_preset"),
+            format_preset=revision.get("format") or source_metadata.get("format_preset"),
             copy_changes={key: value for key, value in revision.items()
                           if key in {"headline", "subheadline", "offer", "supporting_message", "cta"}},
             improvement_instruction=improvement_instruction,

@@ -23,8 +23,13 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+from io import BytesIO
 from pathlib import Path
 from typing import Optional
+from uuid import uuid4
+
+from PIL import Image
 
 from app.core.config import settings
 from app.services.ai import text_shaper
@@ -55,6 +60,14 @@ def validate_asset_bytes(asset_type: str, file_bytes: bytes, extension: str) -> 
         raise ValueError("Invalid JPEG signature")
     if extension == "webp" and file_bytes[:12] != b"RIFF" + file_bytes[4:8] + b"WEBP":
         raise ValueError("Invalid WebP signature")
+    formats = {"png": "PNG", "jpg": "JPEG", "jpeg": "JPEG", "webp": "WEBP"}
+    try:
+        with Image.open(BytesIO(file_bytes), formats=[formats[extension]]) as image:
+            if image.width * image.height > 20_000_000:
+                raise ValueError("Image exceeds 20 megapixels")
+            image.load()
+    except (OSError, Image.DecompressionBombError) as exc:
+        raise ValueError("Uploaded image could not be decoded") from exc
 
 # Valid values for the upload endpoint's asset_type.
 ASSET_TYPES = (
@@ -147,10 +160,20 @@ def _read_meta(kit_dir: Path) -> dict:
     if not meta_file.exists():
         return {}
     try:
-        return json.loads(meta_file.read_text(encoding="utf-8"))
+        data = json.loads(meta_file.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
     except Exception as exc:
         logger.warning("brand_kit meta unreadable campaign_dir=%s error=%s", kit_dir.name, exc)
         return {}
+
+
+def _write_atomic(path: Path, data: bytes) -> None:
+    temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    try:
+        temporary.write_bytes(data)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def get_brand_kit(campaign_id: str) -> BrandKit:
@@ -159,11 +182,16 @@ def get_brand_kit(campaign_id: str) -> BrandKit:
     kit_dir.mkdir(parents=True, exist_ok=True)
 
     def _find(name: str, exts: list[str]) -> Optional[str]:
-        for ext in exts:
-            f = kit_dir / f"{name}.{ext}"
-            if f.exists():
-                return str(f)
-        return None
+        pointer = kit_dir / f"{name}.current"
+        if pointer.is_file():
+            selected = pointer.read_text(encoding="utf-8").strip()
+            candidate = kit_dir / selected
+            if (candidate.name == selected and selected.startswith(f"{name}-")
+                    and candidate.suffix.lstrip(".") in exts and candidate.is_file()):
+                return str(candidate)
+        legacy = [kit_dir / f"{name}.{ext}" for ext in exts]
+        existing = [(path.stat().st_mtime_ns, path.name, path) for path in legacy if path.is_file()]
+        return str(max(existing)[2]) if existing else None
 
     meta = _read_meta(kit_dir)
 
@@ -197,8 +225,9 @@ def save_brand_asset(campaign_id: str, asset_type: str, file_bytes: bytes, filen
     kit_dir.mkdir(parents=True, exist_ok=True)
 
     suffix = Path(filename).suffix.lower()
-    dest = kit_dir / f"{asset_type}{suffix}"
-    dest.write_bytes(file_bytes)
+    dest = kit_dir / f"{asset_type}-{uuid4().hex}{suffix}"
+    _write_atomic(dest, file_bytes)
+    _write_atomic(kit_dir / f"{asset_type}.current", dest.name.encode("utf-8"))
     logger.info("brand_kit saved asset=%s campaign=%s path=%s", asset_type, campaign_id, dest)
     return str(dest)
 
@@ -232,6 +261,6 @@ def save_brand_meta(
         if text_fields.get(key) is not None:
             meta[key] = text_fields[key]
 
-    (kit_dir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    _write_atomic(kit_dir / "meta.json", json.dumps(meta, ensure_ascii=False, indent=2).encode("utf-8"))
     logger.info("brand_kit meta saved campaign=%s keys=%s", campaign_id, sorted(meta))
     return meta

@@ -174,3 +174,58 @@ async def test_failed_load_recovers_and_can_load_another_model(monkeypatch):
 
     assert manager._active_name == "qwen_vl"
     assert services["qwen_vl"].is_loaded is True
+
+
+@pytest.mark.asyncio
+async def test_warm_sdxl_reloads_when_runtime_changes(monkeypatch):
+    services: dict[str, TrackingService] = {}
+    manager = _isolated_manager(monkeypatch, services)
+    monkeypatch.setattr(TrackingService, "configure_runtime", lambda svc, config: setattr(svc, "runtime", config), raising=False)
+    first = {"lora_path": "v1.safetensors", "model_version_id": "first"}
+    second = {"lora_path": None, "model_version_id": "base"}
+    for requested in (first, first, second):
+        async with manager.session("sdxl", runtime_config=requested) as service:
+            assert service.runtime == requested
+    assert services["sdxl"].load_calls == 2
+    assert services["sdxl"].unload_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_cancelling_ad_does_not_release_gpu_slot_before_worker_finishes(monkeypatch):
+    from contextlib import asynccontextmanager
+    from ai import inference_manager as inference
+
+    started, release = threading.Event(), threading.Event()
+    exited = asyncio.Event()
+
+    class Model:
+        def generate_json(self, *_args):
+            started.set()
+            assert release.wait(5)
+            return {}
+
+    @asynccontextmanager
+    async def slot(_):
+        try:
+            yield
+        finally:
+            exited.set()
+
+    @asynccontextmanager
+    async def session(_):
+        yield Model()
+
+    monkeypatch.setattr(inference.gpu_guard, "slot", slot)
+    monkeypatch.setattr(inference.model_manager, "session", session)
+    task = asyncio.create_task(inference.inference_manager.generate_ad_copy("s", "u"))
+    try:
+        assert await asyncio.to_thread(started.wait, 3)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        assert not exited.is_set()
+    finally:
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert exited.is_set()

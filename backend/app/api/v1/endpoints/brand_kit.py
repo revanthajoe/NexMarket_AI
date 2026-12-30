@@ -71,7 +71,7 @@ async def upload_brand_asset(
     """
     if not await db.get(Campaign, campaign_id):
         raise HTTPException(404, "Campaign not found")
-    content = await file.read()
+    content = await file.read(_MAX_FILE_MB * 1024 * 1024 + 1)
     if len(content) > _MAX_FILE_MB * 1024 * 1024:
         raise HTTPException(400, f"File too large (max {_MAX_FILE_MB}MB)")
 

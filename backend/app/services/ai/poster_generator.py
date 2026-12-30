@@ -387,6 +387,7 @@ class PosterGeneratorService:
         improvement_instruction: Optional[str] = None,
         revision: Optional[dict] = None,
         source_metadata: Optional[dict] = None,
+        visual_source: Optional[str] = None,
     ) -> dict:
         logger.info("poster_generate variation=%d provider=%s platform=%s", variation, settings.IMAGE_PROVIDER, platform)
 
@@ -396,12 +397,18 @@ class PosterGeneratorService:
                 target_audience, campaign_goal, brand_style or "",
                 variation, platform, campaign_id, seed, language,
                 sdxl_model_version_id, sdxl_lora_path, format_preset, copy_changes,
-                improvement_instruction, revision, source_metadata,
+                improvement_instruction, revision, source_metadata, visual_source,
             )
         elif settings.IMAGE_PROVIDER == "openai":
             if format_preset or copy_changes or improvement_instruction:
                 raise PosterLayoutError("Poster formats and revisions require the local renderer.")
-            return await self._generate_openai("A placeholder prompt", product_name, variation)
+            prompt = (
+                f"Create an advertising background for {product_name}. "
+                f"Product description: {description}. Audience: {target_audience}. "
+                f"Campaign goal: {campaign_goal}. Visual style: {brand_style or 'commercial photography'}. "
+                "Use a clear primary subject and open space for separate poster copy. Avoid rendered lettering."
+            )
+            return await self._generate_openai(prompt, product_name, variation)
         elif settings.IMAGE_PROVIDER == "mock":
             return await self._generate_mock(product_name, variation, format_preset, platform)
         else:
@@ -448,6 +455,7 @@ class PosterGeneratorService:
         improvement_instruction: Optional[str] = None,
         revision: Optional[dict] = None,
         source_metadata: Optional[dict] = None,
+        visual_source: Optional[str] = None,
     ) -> dict:
         # Declared outside the try: a retry attempt exists only to *improve* on
         # an earlier one, so if a later attempt crashes we must still be able to
@@ -515,9 +523,13 @@ class PosterGeneratorService:
             # every single time and the layout engine below never ran once.
             layout = kit.pick_layout()
 
-            art_directed = settings.POSTER_ART_DIRECTION_ENABLED or bool(reuse and source.get("art_direction"))
+            visual_source = visual_source or source.get("requested_visual_source")
+            art_directed = bool(visual_source or source.get("art_direction") or settings.POSTER_ART_DIRECTION_ENABLED)
+            saved_brand = source.get("brand_snapshot")
+            if saved_brand is not None and revision.get("use_latest_logo"):
+                saved_brand = {key: value for key, value in saved_brand.items() if key != "logo_path"}
             kit, brand_snapshot = await asyncio.to_thread(
-                _render_brand_kit, kit, source.get("brand_snapshot"), art_directed,
+                _render_brand_kit, kit, saved_brand, art_directed,
             )
             composer = BrochureComposer(
                 font_bold_path=kit.font_bold_path,
@@ -536,7 +548,7 @@ class PosterGeneratorService:
                     changes=changes, revision=revision, instruction=improvement_instruction,
                     source=source, reuse_path=background if reuse else None,
                     legacy_layout=legacy_layout, lora_path=sdxl_lora_path,
-                    model_version_id=sdxl_model_version_id, upload=_UPLOAD,
+                    model_version_id=sdxl_model_version_id, upload=_UPLOAD, visual_source=visual_source,
                 )
             timer = StageTimer()
             with timer.stage("copy_spec"):

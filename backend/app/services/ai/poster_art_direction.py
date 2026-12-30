@@ -25,6 +25,8 @@ class SourceStrategy(StrEnum):
     GENERATE = "generate"
     SCREENSHOT = "screenshot"
     PRODUCT = "product_environment"
+    PRODUCT_ASSET = "product_asset"
+    DRAFT = "text_only"
     APPROVED = "approved_photo"
     REUSE = "reuse_background"
 
@@ -129,17 +131,28 @@ def classify_category(product: str, description: str) -> Category:
     return max(scores, key=scores.get) if any(scores.values()) else Category.PRODUCT
 
 
-def choose_source(category: Category, kit, *, reuse=False, replace_background=False) -> SourceStrategy:
+def choose_source(category: Category, kit, *, reuse=False, replace_background=False,
+                  visual_source=None, gpu_available=True) -> SourceStrategy:
     if reuse:
         return SourceStrategy.REUSE
-    screenshot = category == Category.SOFTWARE and getattr(kit, "screenshot_path", None)
+    screenshot = getattr(kit, "screenshot_path", None)
+    product = getattr(kit, "product_cutout_path", None) or getattr(kit, "product_image_path", None)
+    if visual_source is not None and not replace_background and visual_source != "generate":
+        if screenshot and (category == Category.SOFTWARE or not product):
+            return SourceStrategy.SCREENSHOT
+        if getattr(kit, "approved_background_path", None):
+            return SourceStrategy.APPROVED
+        if product:
+            return SourceStrategy.PRODUCT_ASSET
+        if not gpu_available or visual_source == "asset":
+            return SourceStrategy.DRAFT
+    screenshot = screenshot and (category == Category.SOFTWARE or not product)
+    replace_background = replace_background or visual_source == "generate"
     if screenshot and not replace_background:
         return SourceStrategy.SCREENSHOT
     if getattr(kit, "approved_background_path", None) and not replace_background:
         return SourceStrategy.APPROVED
-    if screenshot or getattr(kit, "product_cutout_path", None) or (
-        category == Category.PRODUCT and getattr(kit, "product_image_path", None)
-    ):
+    if screenshot or product:
         return SourceStrategy.PRODUCT
     return SourceStrategy.GENERATE
 

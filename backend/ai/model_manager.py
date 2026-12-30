@@ -34,11 +34,13 @@ from typing import AsyncIterator, Dict, Optional, Type
 
 from ai.base_model import BaseModelService
 from ai.device_manager import device_manager
+from ai.executor import retain, run_blocking
 from ai.model_registry import REGISTRY, ModelSpec, get_spec
 from ai import memory_manager
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
+_CPU_MODELS = frozenset({"distilbert", "xgboost", "lstm"})
 
 
 class ModelManager:
@@ -76,6 +78,7 @@ class ModelManager:
         self._idle: asyncio.Event = asyncio.Event()      # set when nobody uses the resident model
         self._idle.set()
         self._active_name: Optional[str] = None           # currently resident model key
+        self._active_config: dict = {}
         self._active_users: int = 0                       # sessions using it right now
         self._swapping: bool = False                      # a load/unload is in flight
         self._services: Dict[str, BaseModelService] = {}  # cached service instances
@@ -109,6 +112,14 @@ class ModelManager:
         ordered by the swap path, which waits for in-flight users before
         freeing the model.
         """
+        if model_key in _CPU_MODELS:
+            async with self._model_locks.setdefault(model_key, asyncio.Lock()):
+                service = self._get_or_create(model_key)
+                if not service.is_loaded:
+                    await run_blocking(service.load)
+                yield service
+            return
+
         service = await self._acquire(model_key, runtime_config)
         try:
             async with self._model_locks.setdefault(model_key, asyncio.Lock()):
@@ -127,13 +138,13 @@ class ModelManager:
         """
         # No await between the check and the increment, so on the single event
         # loop this is atomic against _release() and the swap path.
-        if self._active_name == model_key and not self._swapping:
+        requested_config = dict(runtime_config or {})
+        if self._active_name == model_key and self._active_config == requested_config and not self._swapping:
             self._active_users += 1
             return self._services[model_key]
 
-        spec = get_spec(model_key)
         async with self._swap_lock:
-            if self._active_name != model_key:
+            if self._active_name != model_key or self._active_config != requested_config:
                 self._swapping = True
                 try:
                     # In-flight inference has to finish before its model is freed.
@@ -141,26 +152,41 @@ class ModelManager:
                         self._idle.clear()
                         await self._idle.wait()
 
-                    if self._active_name:
-                        await self._unload(self._active_name)
-                        self._active_name = None
-
-                    service = self._get_or_create(model_key)
-                    if runtime_config and hasattr(service, "configure_runtime"):
-                        service.configure_runtime(runtime_config)
-                    if not service.is_loaded:
-                        logger.info(
-                            "model_manager load model=%s id=%s", model_key, spec.model_id
-                        )
-                        await self._load(model_key, service)
-
-                    self._active_name = model_key
-                    memory_manager.log_vram(f"after loading {model_key}")
+                    await retain(asyncio.create_task(self._switch_model(model_key, requested_config)))
                 finally:
                     self._swapping = False
 
             self._active_users += 1
             return self._services[model_key]
+
+    async def _clear_gpu_model(self) -> None:
+        if self._active_name:
+            await self._unload(self._active_name)
+            self._active_name = None
+            self._active_config = {}
+
+    async def _switch_model(self, model_key: str, configuration: dict) -> None:
+        await self._clear_gpu_model()
+        service = self._get_or_create(model_key)
+        if hasattr(service, "configure_runtime"):
+            service.configure_runtime(configuration)
+        if not service.is_loaded:
+            logger.info("model_manager load model=%s id=%s", model_key, get_spec(model_key).model_id)
+            await self._load(model_key, service)
+        self._active_name = model_key
+        self._active_config = configuration
+        memory_manager.log_vram(f"after loading {model_key}")
+
+    async def discard(self, model_key: str) -> None:
+        """Release a failed GPU model once its inference session has closed."""
+        async with self._swap_lock:
+            if self._active_name != model_key or self._active_users:
+                return
+            self._swapping = True
+            try:
+                await retain(asyncio.create_task(self._clear_gpu_model()))
+            finally:
+                self._swapping = False
 
     def _release(self) -> None:
         """Drop one user slot; the model itself is deliberately left resident."""
@@ -177,7 +203,7 @@ class ModelManager:
         """
         try:
             async with self.session(model_key) as svc:
-                return svc.health_check()
+                return await run_blocking(svc.health_check)
         except Exception as exc:
             logger.error("health_check_failed model=%s error=%s", model_key, exc)
             return False

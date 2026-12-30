@@ -60,6 +60,8 @@ os.environ["SOCIAL_MODE"] = "mock"
 # Existing tests call protected routes without keys; keyless access is an explicit
 # dev-only opt-in (see ALLOW_INSECURE_DEV_AUTH). Auth tests monkeypatch it off.
 os.environ["ALLOW_INSECURE_DEV_AUTH"] = "true"
+os.environ["APP_API_KEY"] = ""
+os.environ["N8N_API_KEY"] = ""
 # Some tests post to the Telegram webhook without a secret; that is a separate dev-only opt-in.
 os.environ["ALLOW_INSECURE_WEBHOOKS"] = "true"
 

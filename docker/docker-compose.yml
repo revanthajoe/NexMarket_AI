@@ -84,6 +84,7 @@ services:
     volumes:
       - poster_assets:/app/assets/posters
       - poster_creative_assets:/app/assets/poster_creative_assets
+      - brand_kits:/app/assets/brand_kits
       - ml_data:/app/ml
       - hf_cache:/root/.cache/huggingface
     depends_on:
@@ -94,7 +95,7 @@ services:
       <<: *backend-environment
       WORKER_IN_PROCESS: "false"
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5).status == 200 else 1)"]
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=5).status == 200 else 1)"]
       interval: 15s
       timeout: 10s
       retries: 5
@@ -111,6 +112,7 @@ services:
     volumes:
       - poster_assets:/app/assets/posters
       - poster_creative_assets:/app/assets/poster_creative_assets
+      - brand_kits:/app/assets/brand_kits
       - ml_data:/app/ml
     depends_on:
       backend:
@@ -199,6 +201,7 @@ volumes:
   postgres_data:
   poster_assets:
   poster_creative_assets:
+  brand_kits:
   n8n_data:
   ml_data:
   hf_cache:

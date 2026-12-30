@@ -103,7 +103,18 @@ def test_brand_asset_signature_validation_rejects_mismatched_content():
 
 
 def test_brand_asset_signature_validation_accepts_png():
-    validate_asset_bytes("logo", b"\x89PNG\r\n\x1a\npayload", "png")
+    from io import BytesIO
+
+    from PIL import Image
+
+    data = BytesIO()
+    Image.new("RGB", (4, 4), "blue").save(data, "PNG")
+    validate_asset_bytes("logo", data.getvalue(), "png")
+
+
+def test_brand_asset_requires_decodable_pixels():
+    with pytest.raises(ValueError, match="could not be decoded"):
+        validate_asset_bytes("logo", b"\x89PNG\r\n\x1a\npayload", "png")
 
 
 @pytest.mark.parametrize("origins", ["*", "http://localhost:3000,*"])

@@ -19,7 +19,6 @@ import logging
 from typing import List
 
 from ai.base_model import BaseModelService
-from ai.device_manager import device_manager
 from ai import memory_manager
 from ai.model_registry import get_spec
 
@@ -42,7 +41,7 @@ class DistilBERTService(BaseModelService):
     def _do_load(self) -> None:
         from transformers import pipeline as hf_pipeline
 
-        device_id = 0 if device_manager.info.has_cuda else -1
+        device_id = -1
         logger.info("distilbert loading model_id=%s device_id=%d", _SPEC.model_id, device_id)
 
         self._pipeline = hf_pipeline(

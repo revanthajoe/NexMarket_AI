@@ -56,7 +56,7 @@ poster evaluation — see
 | `AI_TEXT_PROVIDER` | Poster copy, poster scene spec, poster evaluation text, ad copy | `local` (Qwen2.5-3B and Qwen2.5-VL) |
 | `LLM_PROVIDER` | Optional legacy LLM setting for unrelated services | `openai` / `local` |
 | `VISION_PROVIDER` | Optional legacy vision setting for unrelated services | `openai` / `local` |
-| `IMAGE_PROVIDER` | Poster image generation | `openai` / `stability` / `mock` / `local` |
+| `IMAGE_PROVIDER` | Poster image generation | `openai` / `mock` / `local` |
 
 The active poster and ad-copy path is local-only: Qwen2.5-3B produces
 structured copy and visual specifications, SDXL generates the image, and

@@ -114,6 +114,8 @@ class PosterCopyChanges(BaseModel):
 class PosterRevisionRequest(PosterCopyChanges):
     model_config = {"extra": "forbid"}
 
+    use_latest_logo: Optional[Literal[True]] = None
+    format: Optional[Literal["story", "square", "landscape"]] = None
     layout: Optional[Literal["hero_focused", "offer_focused", "lifestyle", "minimal", "split_visual"]] = None
     visual_style: Optional[str] = Field(None, min_length=1, max_length=200)
     background: Optional[str] = Field(None, min_length=1, max_length=300)
@@ -128,6 +130,7 @@ class PosterRevisionRequest(PosterCopyChanges):
 
 class PosterGenerateRequest(BaseModel):
     format: Optional[Literal["story", "square", "landscape"]] = None
+    visual_source: Literal["auto", "asset", "generate"] = "auto"
     platform: Optional[Literal["instagram", "facebook", "telegram", "whatsapp"]] = None
     copy_overrides: Optional[PosterCopyChanges] = Field(None, alias="copy")
     campaign_id: str
@@ -182,6 +185,11 @@ class PosterRead(BaseModel):
                 if key in spec}
 
     @computed_field
+    @property
+    def visual_source(self) -> Optional[str]:
+        return (self.metadata_ or {}).get("visual_source")
+
+    @computed_field  # type: ignore[prop-decorator]
     @property
     def background_review(self) -> Optional[dict[str, Any]]:
         value = (self.metadata_ or {}).get("background_evaluation")

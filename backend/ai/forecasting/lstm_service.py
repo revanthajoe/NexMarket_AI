@@ -32,7 +32,6 @@ import torch
 import torch.nn as nn
 
 from ai.base_model import BaseModelService
-from ai.device_manager import device_manager
 from ai import memory_manager
 from ai.model_registry import get_spec, local_artifact_path
 
@@ -97,7 +96,6 @@ class LSTMService(BaseModelService):
                 "synthetic training is disabled"
             )
 
-        self._model = self._model.to(device_manager.torch_device)
         self._model.eval()
 
     def _do_unload(self) -> None:
@@ -138,7 +136,6 @@ class LSTMService(BaseModelService):
             buf = window_n.copy()
             for _ in range(horizon_days):
                 x   = torch.tensor(buf[-_SEQ_LEN:], dtype=torch.float32).unsqueeze(0)
-                x   = x.to(device_manager.torch_device)
                 out = self._model(x).cpu().numpy()[0]          # (5,)
                 predictions.append(out)
                 # Append prediction to buffer for next step

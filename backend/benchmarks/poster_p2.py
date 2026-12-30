@@ -127,7 +127,7 @@ async def run(args):
     from app.services.ai.brochure_composer import BrochureComposer, PosterCreativeSpec
     from app.services.ai.platform_formats import resolve_export
     from app.services.ai.poster_art_direction import SourceStrategy, build_prompt, choose_source, classify_category, make_direction
-    from app.services.ai.poster_background import available_subject_position, check_background, resolve_assets, save_local_background
+    from app.services.ai.poster_background import available_subject_position, check_background, layout_prompt, resolve_assets, save_local_background
     from ai.diffusion import sdxl_service
     from ai.model_manager import model_manager
 
@@ -173,7 +173,7 @@ async def run(args):
                 composition_strategy="hero_focused", color_direction="", platform="instagram",
                 aspect_ratio=fmt.aspect_ratio, variation_index=0,
             )
-            for variant in ("generic", "category", "composition", "source"):
+            for variant in args.variants:
                 name = f"{brief.id}-{variant}"
                 record_file = records / f"{name}.json"
                 if record_file.exists():
@@ -188,14 +188,22 @@ async def run(args):
                 if assets:
                     render_kit.product_cutout_path = assets.foreground
                 plan = composer.plan_dynamic(creative, render_kit, fmt.width, fmt.height, fmt.safe_margin_pct)
-                aware = variant in {"composition", "source"}
+                aware = variant in {"composition", "source", "single_scene"}
                 direction = make_direction(
                     brief.product, brief.description, "sales", "Customers", fmt.aspect_ratio, route,
                     boxes=plan.protected_regions if aware else (),
-                    subject_position=available_subject_position(plan) if aware else "",
+                    subject_position=f"{available_subject_position(plan)}; {layout_prompt(plan)}" if aware else "",
                 )
                 prompt = legacy_prompt(brief) if variant == "generic" else build_prompt(direction)
                 negative = generic_negative if variant == "generic" else direction.negative_prompt
+                if variant == "single_scene":
+                    if brief.id != "coffee":
+                        raise ValueError("The single-scene trial is defined for the coffee brief only.")
+                    prompt = ("One editorial photograph of a single stainless-steel tumbler of South Indian filter "
+                              "coffee. The entire tumbler stands low in the frame on a continuous dark walnut "
+                              "counter. The upper half is an uninterrupted matte wall. Warm window light, "
+                              "three-quarter view, simple cafe setting, no lettering.")
+                seed = args.seed if args.seed is not None else brief.seed
                 generate = service is not None and route in {SourceStrategy.GENERATE, SourceStrategy.PRODUCT}
                 if args.cpu_only and not assets:
                     continue
@@ -203,7 +211,7 @@ async def run(args):
                 path = images / f"{name}.png"
                 record = {
                     "case": name, "variant": variant, "campaign": brief.id, "category": category.value,
-                    "expected_category": expected_category, "format": brief.format, "seed": brief.seed,
+                    "expected_category": expected_category, "format": brief.format, "seed": seed,
                     "route": route.value, "prompt": prompt if generate else None, "negative": negative if generate else None,
                     "art_direction": direction.model_dump(mode="json"),
                     "steps": args.steps if generate else 0, "cpu_offload": generate,
@@ -218,14 +226,16 @@ async def run(args):
                 try:
                     if generate:
                         generated = await asyncio.to_thread(
-                            service.generate, prompt, brief.product, 0, negative, w, h, brief.seed,
+                            service.generate, prompt, brief.product, 0, negative, w, h, seed,
                         )
                         (images / generated["image_url"].rsplit("/", 1)[-1]).replace(path)
                     else:
                         save_local_background(path, (w, h), "#263944")
                     record["generation_s"] = round(perf_counter() - start, 3)
+                    check_start = perf_counter()
                     evaluation = check_background(path, (w, h), plan, generated=generate,
                                                   authoritative_asset=bool(assets and assets.foreground))
+                    record["evaluation_s"] = round(perf_counter() - check_start, 6)
                     final = posters / f"{name}.png"
                     composer.compose_dynamic(creative, str(path), render_kit, str(final), fmt.width,
                                              fmt.height, fmt.safe_margin_pct, layout=plan)
@@ -262,7 +272,7 @@ async def run(args):
     results = [json.loads(path.read_text(encoding="utf-8")) for path in sorted(records.glob("*.json"))]
     columns = ("case", "category", "format", "variant", "status", "steps", "generation_s", "total_s",
                "peak_gpu_mib", "peak_ram_mib", "peak_torch_allocated_mib", "retry_count",
-               "first_attempt_human", "image", "poster", "error")
+               "first_attempt_human", "evaluation_s", "image", "poster", "error")
     with (root / "performance.csv").open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=columns, extrasaction="ignore")
         writer.writeheader()
@@ -274,5 +284,8 @@ if __name__ == "__main__":
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--steps", type=int, choices=(16, 22, 28), default=16)
     parser.add_argument("--only", nargs="*")
+    parser.add_argument("--variants", nargs="+", choices=("generic", "category", "composition", "source", "single_scene"),
+                        default=("generic", "category", "composition", "source"))
+    parser.add_argument("--seed", type=int)
     parser.add_argument("--cpu-only", action="store_true")
     asyncio.run(run(parser.parse_args()))

@@ -39,8 +39,8 @@ import logging
 from pathlib import Path
 from typing import Optional
 
-from dataclasses import dataclass
-from PIL import Image, ImageDraw, ImageOps
+from dataclasses import dataclass, field
+from PIL import Image, ImageDraw, ImageOps, ImageStat
 
 from app.services.ai import text_shaper
 from app.services.ai.icon_library import draw_icon, pick_icon
@@ -83,6 +83,9 @@ class DynamicPosterLayout:
     asset: Optional[Image.Image]
     asset_origin: tuple[int, int]
     asset_region: Optional[tuple[int, int, int, int]]
+    regions: dict[str, tuple[int, int, int, int]] = field(default_factory=dict)
+    safe_margin: int = 0
+    focal_region: Optional[tuple[int, int, int, int]] = None
 
 
 logger = logging.getLogger(__name__)
@@ -610,9 +613,9 @@ class BrochureComposer:
         if not isinstance(spec, PosterCreativeSpec):
             return self.compose_legacy(*args, **kwargs)
 
-        return self.compose_dynamic(
-            **dict(zip(("base_image_path", "kit", "output_path"), args[1:4]), **kwargs)
-        )
+        positional = dict(zip(("spec", "base_image_path", "kit", "output_path",
+                               "target_width", "target_height", "safe_margin_pct"), args))
+        return self.compose_dynamic(**(positional | kwargs))
 
     def _text_block(self, text, width, size, bold, color):
         font = self._font_path(text, bold=bold)
@@ -635,13 +638,18 @@ class BrochureComposer:
         return block
 
     @staticmethod
-    def _fit_asset(path, width, height):
+    def _fit_asset(path, width, height, *, upscale=False, max_scale=None):
         with Image.open(path) as raw:
             asset = ImageOps.exif_transpose(raw).convert("RGBA")
         ink = asset.getchannel("A").getbbox()
         if ink is None:
             raise PosterLayoutError("A supplied poster asset is fully transparent.")
         asset = asset.crop(ink)
+        if max_scale is not None:
+            width = min(width, round(asset.width * max_scale))
+            height = min(height, round(asset.height * max_scale))
+        if upscale:
+            return ImageOps.contain(asset, (width, height), Image.Resampling.LANCZOS)
         asset.thumbnail((width, height), Image.Resampling.LANCZOS)
         return asset
 
@@ -649,129 +657,177 @@ class BrochureComposer:
         self, spec: PosterCreativeSpec, kit, target_width: int, target_height: int,
         safe_margin_pct: float = 0.06,
     ) -> DynamicPosterLayout:
-        """Compute the same raster layout used by the final compositor."""
-        W, H = target_width, target_height
-        edge = min(W, H)
-        margin = max(1, round(edge * safe_margin_pct))
-        gap = max(4, round(edge * 0.018))
-        width = W - 2 * margin
-        bottom = H - margin
-        white = (255, 255, 255, 255)
-        panel = (12, 16, 24, 224)
-        protected = []
-        overlay = Image.new("RGBA", (W, H))
-        draw = ImageDraw.Draw(overlay)
+        """Measure shaped copy and reserve artwork space before rendering."""
+        w, h = target_width, target_height
+        if min(w, h) < 64 or not 0 <= safe_margin_pct < .25:
+            raise PosterLayoutError("Invalid poster dimensions or safe margin.")
+        if any(not value.strip() for value in (spec.headline, spec.offer, spec.cta)):
+            raise PosterLayoutError("A headline, offer and CTA are required.")
 
-        logo = getattr(kit, "logo_path", None)
-        brand = (self._fit_asset(logo, width // 3, max(1, round(edge * 0.12))) if logo
-                 else self._text_block(spec.brand_name or spec.product_name, width - 2 * gap,
-                                       max(12, round(edge * 0.037)), True, white))
+        edge = min(w, h)
+        margin = max(1, round(edge * safe_margin_pct))
+        width = w - 2 * margin
+        unit = max(4, round(edge * .014))
+        pad = 2 * unit
+        ink = (19, 29, 44, 255)
+        muted = (66, 81, 100, 255)
+        paper = (248, 247, 243, 255)
+        white = (255, 255, 255, 255)
+        accent = _hex_to_rgba(spec.brand_color_hex, default=(220, 40, 40, 255))
+        luminance = sum(weight * (v / 12.92 if v <= .04045 else ((v + .055) / 1.055) ** 2.4)
+                        for weight, v in zip((.2126, .7152, .0722), (c / 255 for c in accent[:3])))
+        button_ink = (0, 0, 0, 255) if luminance > .179 else white
+        overlay = Image.new("RGBA", (w, h))
+        draw = ImageDraw.Draw(overlay)
+        regions = {}
+
+        def box(x, y, width, height):
+            return x, y, x + width, y + height
+
+        def panel(rect, color, radius=0):
+            x0, y0, x1, y1 = rect
+            draw.rounded_rectangle((x0, y0, x1 - 1, y1 - 1), radius=radius, fill=color)
+
+        logo_path = getattr(kit, "logo_path", None)
+        brand = (self._fit_asset(logo_path, width // 3, 5 * unit, upscale=True, max_scale=2) if logo_path else
+                 self._text_block(spec.brand_name or spec.product_name, width - 2 * pad,
+                                  max(12, round(edge * .031)), True, ink))
         if brand is None:
             raise PosterLayoutError("The brand name does not fit. Use a shorter name or a logo.")
-        if not logo:
-            draw.rectangle((margin, margin, margin + brand.width + 2 * gap,
-                            margin + brand.height + 2 * gap), fill=panel)
-        inset = 0 if logo else gap
-        overlay.alpha_composite(brand, (margin + inset, margin + inset))
-        protected.append((margin, margin, margin + brand.width + 2 * inset + int(not logo),
-                          margin + brand.height + 2 * inset + int(not logo)))
-        top = margin + brand.height + 2 * inset + gap
+        regions["logo" if logo_path else "brand"] = box(margin, margin, brand.width + 2 * unit,
+                                                      brand.height + 2 * unit)
+        brand_surface = paper
+        if logo_path:
+            mean = ImageStat.Stat(brand.convert("L"), mask=brand.getchannel("A")).mean[0]
+            if mean > 150:
+                brand_surface = ink
+        panel(next(iter(regions.values())), brand_surface, unit)
+        overlay.alpha_composite(brand, (margin + unit, margin + unit))
+        top = margin + brand.height + 3 * unit
+        bottom = h - margin
 
-        contact = " ? ".join(value for value in (
+        contact = "  /  ".join(value for value in (
             getattr(kit, "phone", ""), getattr(kit, "website", ""),
             getattr(kit, "address_en", "") or getattr(kit, "address_ta", ""),
         ) if value)
         if contact:
-            footer = self._text_block(contact, width - 2 * gap, max(11, round(edge * 0.026)), False, white)
-            if footer is None or footer.height > H * 0.16:
+            footer = self._text_block(contact, width - 2 * pad, max(11, round(edge * .026)), False, ink)
+            if footer is None or footer.height > h * .13:
                 raise PosterLayoutError("The contact footer does not fit. Shorten the contact details.")
-            y = bottom - footer.height - 2 * gap
-            draw.rectangle((margin, y, W - margin - 1, bottom - 1), fill=panel)
-            overlay.alpha_composite(footer, (margin + gap, y + gap))
-            protected.append((margin, y, W - margin, bottom))
-            bottom = y - gap
+            y = bottom - footer.height - 2 * unit
+            if y <= top:
+                raise PosterLayoutError("The contact footer leaves no room for the poster.")
+            regions["footer"] = box(margin, y, width, footer.height + 2 * unit)
+            panel(regions["footer"], paper, unit)
+            overlay.alpha_composite(footer, (margin + pad, y + unit))
+            bottom = y - unit
 
-        cutout_path = getattr(kit, "product_cutout_path", None)
-        # Reserve both axes for the product before trying to fit any copy.
-        side_by_side = bool(cutout_path and W >= H)
-        art_h = round((bottom - top) * 0.30) if cutout_path and not side_by_side else 0
-        art_w = round(width * 0.30) if side_by_side else 0
-        text_w = width - art_w - (gap if art_w else 0)
-        if art_h:
-            top += art_h + gap
-        available = bottom - top
-        pill = _hex_to_rgba(spec.brand_color_hex, default=(220, 40, 40, 255))
-        rgb = [v / 255 for v in pill[:3]]
-        light = sum(w * (v / 12.92 if v <= .04045 else ((v + .055) / 1.055) ** 2.4)
-                    for w, v in zip((.2126, .7152, .0722), rgb))
-        cta_ink = (0, 0, 0, 255) if light > .179 else white
+        asset_path = getattr(kit, "product_cutout_path", None)
+        split = w / h >= 1.2 or bool(asset_path and w >= h and spec.composition_strategy == "split_visual")
+        if split:
+            rail = round(width * (.55 if asset_path else .60))
+        else:
+            rail = round(width * .88) if spec.composition_strategy == "minimal" else width
+        visual_min = 0 if split else round((bottom - top) * (.26 if asset_path else .18))
         fields = (
-            (spec.headline, .068 if spec.composition_strategy == "offer_focused" else .057, True, white),
-            (spec.subheadline, .037, False, white),
-            (spec.offer, .047, True, white),
-            (spec.supporting_message, .032, False, white),
-            (spec.cta, .037, True, cta_ink),
+            ("headline", spec.headline, .080, True, ink, 0, 0),
+            ("subheadline", spec.subheadline, .043, False, muted, 0, 0),
+            ("supporting_message", spec.supporting_message, .031, False, muted, 0, 0),
+            ("offer", spec.offer, .045, True, ink, unit, unit),
+            ("cta", spec.cta, .034, True, button_ink, pad, unit),
         )
-        blocks = []
-        for scale in (1, .90, .80, .70, .60, .50):
+        for scale in (1, .92, .84, .76, .68, .60, .52):
             blocks = []
-            for index, (value, fraction, bold, color) in enumerate(fields):
+            for name, value, fraction, bold, color, px, py in fields:
                 if not value or not value.strip():
                     continue
-                is_cta = index == 4
-                block = self._text_block(value, text_w - gap * (6 if is_cta else 2),
-                                         max(12, round(edge * fraction * scale)), bold, color)
-                if block is None:
+                tile = self._text_block(value, rail - 2 * (pad + px),
+                                        max(12, round(edge * fraction * scale)), bold, color)
+                if tile is None:
                     break
-                blocks.append((block, is_cta))
+                blocks.append((name, tile, px, py))
             else:
-                height = gap * (len(blocks) + 1) + sum(b.height + (2 * gap if cta else 0)
-                                                         for b, cta in blocks)
-                if height <= available:
+                panel_height = 2 * pad + (len(blocks) - 1) * unit + sum(
+                    max(tile.height + 2 * py, 4 * unit if name == "cta" else 0)
+                    for name, tile, px, py in blocks)
+                if panel_height <= bottom - top - visual_min:
                     break
         else:
             raise PosterLayoutError("Poster text does not fit this format. Shorten the copy or choose a larger format.")
 
-        art = None
-        art_origin = (0, 0)
-        art_region = None
-        if cutout_path:
-            art = self._fit_asset(cutout_path, art_w or width, available if art_w else art_h)
-            x = W - margin - art_w + (art_w - art.width) // 2 if art_w else (W - art.width) // 2
-            y = top + (available - art.height) // 2 if art_w else top - gap - (art_h + art.height) // 2
-            art_origin = (x, y)
-            art_region = (x, y, x + art.width, y + art.height)
+        leading_visual = spec.composition_strategy != "hero_focused"
+        if split:
+            room = bottom - top - panel_height
+            offset = {"offer_focused": room, "minimal": 0, "hero_focused": room // 3}
+            panel_y = top + offset.get(spec.composition_strategy, room // 2)
+            focal = (margin + rail + unit, top, w - margin, bottom)
+        elif leading_visual:
+            room = bottom - top - panel_height - visual_min
+            shift = room // 4 if spec.composition_strategy == "lifestyle" else 0
+            panel_y = bottom - panel_height - shift
+            focal = (margin, top, w - margin, panel_y - unit)
+        else:
+            panel_y = top
+            focal = (margin, panel_y + panel_height + unit, w - margin, bottom)
 
-        if spec.composition_strategy in {"offer_focused", "split_visual", "minimal"}:
-            top = bottom - height
-        elif spec.composition_strategy == "lifestyle":
-            top += (available - height) // 2
-        draw.rounded_rectangle((margin, top, margin + text_w - 1, top + height - 1),
-                               radius=gap, fill=panel)
-        protected.append((margin, top, margin + text_w, top + height))
-        y = top + gap
-        for block, is_cta in blocks:
-            x = margin + gap
-            if is_cta:
-                draw.rounded_rectangle((x, y, x + block.width + 4 * gap - 1,
-                                        y + block.height + 2 * gap - 1), radius=gap, fill=pill)
-                overlay.alpha_composite(block, (x + 2 * gap, y + gap))
-                y += 2 * gap
-            else:
-                overlay.alpha_composite(block, (x, y))
-            y += block.height + gap
-        return DynamicPosterLayout(overlay, tuple(protected), art, art_origin, art_region)
+        copy_panel = box(margin, panel_y, rail, panel_height)
+        panel(copy_panel, paper, pad)
+        y = panel_y + pad
+        for name, tile, px, py in blocks:
+            x = margin + pad
+            block_height = max(tile.height + 2 * py, 4 * unit if name == "cta" else 0)
+            block_width = tile.width + 2 * px
+            if name == "cta":
+                block_width = max(block_width, min(12 * unit, rail - 2 * pad))
+            rect = box(x, y, block_width, block_height)
+            regions[name] = rect
+            if name == "offer":
+                panel(rect, (230, 234, 238, 255), unit)
+            elif name == "cta":
+                panel(rect, accent, unit)
+            overlay.alpha_composite(tile, (x + (block_width - tile.width) // 2,
+                                           y + (block_height - tile.height) // 2))
+            y += block_height + unit
+
+        asset = None
+        asset_origin = (0, 0)
+        asset_region = None
+        if asset_path:
+            x0, y0, x1, y1 = focal
+            asset = self._fit_asset(asset_path, x1 - x0 - unit, y1 - y0 - unit, upscale=True)
+            asset_origin = ((x0 + x1 - asset.width) // 2, (y0 + y1 - asset.height) // 2)
+            asset_region = box(*asset_origin, asset.width, asset.height)
+            regions["product"] = asset_region
+        protected = tuple(regions[key] for key in ("brand", "logo", "footer") if key in regions) + (copy_panel,)
+        for index, (x0, y0, x1, y1) in enumerate(regions.values()):
+            if not (margin <= x0 < x1 <= w - margin and margin <= y0 < y1 <= h - margin):
+                raise PosterLayoutError("A poster element exceeds the safe margins.")
+            if any(max(x0, l) < min(x1, r) and max(y0, t) < min(y1, b)
+                   for l, t, r, b in list(regions.values())[:index]):
+                raise PosterLayoutError("Poster elements overlap.")
+        return DynamicPosterLayout(overlay, protected, asset, asset_origin, asset_region,
+                                   regions, margin, focal)
 
     def compose_dynamic(
         self, spec: PosterCreativeSpec, base_image_path: str, kit, output_path: str,
         target_width: int = 1080, target_height: int = 1080, safe_margin_pct: float = 0.06,
-        *, layout: Optional[DynamicPosterLayout] = None,
+        *, layout: Optional[DynamicPosterLayout] = None, contain_visual: bool = False,
     ) -> str:
         from app.services.ai.poster_composer import PosterComposer
 
         layout = layout or self.plan_dynamic(spec, kit, target_width, target_height, safe_margin_pct)
+        if layout.overlay.size != (target_width, target_height):
+            raise PosterLayoutError("The layout dimensions do not match the export.")
         with Image.open(base_image_path) as raw:
-            img = PosterComposer._cover_resize(raw.convert("RGBA"), target_width, target_height)
+            if contain_visual and layout.focal_region and layout.asset is None:
+                from PIL import ImageOps
+
+                x0, y0, x1, y1 = layout.focal_region
+                visual = ImageOps.contain(raw.convert("RGBA"), (x1 - x0, y1 - y0), Image.Resampling.LANCZOS)
+                img = Image.new("RGBA", (target_width, target_height), (234, 237, 241, 255))
+                img.alpha_composite(visual, ((x0 + x1 - visual.width) // 2, (y0 + y1 - visual.height) // 2))
+            else:
+                img = PosterComposer._cover_resize(raw.convert("RGBA"), target_width, target_height)
         if layout.asset is not None:
             img.alpha_composite(layout.asset, layout.asset_origin)
         img.alpha_composite(layout.overlay)

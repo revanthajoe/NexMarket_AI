@@ -80,6 +80,14 @@ def test_unrenderable_word_raises():
         render(creative(headline="W" * 300), (640, 360))
 
 
+def test_required_copy_and_canvas_dimensions_are_validated():
+    composer = BrochureComposer()
+    with pytest.raises(PosterLayoutError, match="required"):
+        composer.plan_dynamic(creative(cta=" "), None, 600, 600)
+    with pytest.raises(PosterLayoutError, match="dimensions"):
+        composer.plan_dynamic(creative(), None, 0, 600)
+
+
 @pytest.mark.parametrize("preset,size", FORMATS.items())
 def test_explicit_format_and_legacy_default(preset, size):
     for platform in ("instagram", "facebook", "telegram", "whatsapp"):
@@ -104,6 +112,7 @@ async def test_poster_api_renders_formats_and_applies_revisions(client, monkeypa
     from uuid import uuid4
 
     from ai.inference_manager import inference_manager
+    from ai.device_manager import device_manager
     from app.api.v1.endpoints import posters
     from app.db.session import AsyncSessionLocal
     from app.models.models import Poster
@@ -113,6 +122,9 @@ async def test_poster_api_renders_formats_and_applies_revisions(client, monkeypa
     gen._UPLOAD.mkdir()
     monkeypatch.setattr(gen.settings, "IMAGE_PROVIDER", "local")
     monkeypatch.setattr(gen.settings, "STATIC_BASE_URL", "http://localhost/static")
+    monkeypatch.setattr(gen.settings, "POSTER_BACKGROUND_RETRIES", 0)
+    monkeypatch.setattr(device_manager.info, "has_cuda", True)
+    monkeypatch.setattr(device_manager.info, "vram_total_gb", 6.0)
     logo = tmp_path / "logo.png"
     Image.new("RGBA", (70, 30), "green").save(logo)
     kit = gen.get_brand_kit("poster-p0-missing-kit")
@@ -204,6 +216,15 @@ async def test_poster_api_renders_formats_and_applies_revisions(client, monkeypa
             assert image.getpixel((40, 30)) == prior.getpixel((40, 30))
             assert image.tobytes() != prior.tobytes()
 
+    logo_revision = await client.post(root, json={"use_latest_logo": True})
+    assert logo_revision.status_code == 200, logo_revision.text
+    refreshed = await metadata(logo_revision.json())
+    assert refreshed["background_reused"]
+    assert refreshed["visual_url"] == original_meta["visual_url"]
+    assert len(visuals) == actual_calls
+    assert {key for key, value in refreshed["brand_snapshot"].items()
+            if value != original_meta["brand_snapshot"][key]} == {"logo_path"}
+
     for edit, expected in (
         ({"visual_style": "Editorial studio portrait"}, "Editorial studio portrait"),
         ({"background": "A quiet blue studio"}, "A quiet blue studio"),
@@ -214,8 +235,8 @@ async def test_poster_api_renders_formats_and_applies_revisions(client, monkeypa
         revised = response.json()
         assert not (await metadata(revised))["background_reused"]
         assert expected in visuals[-1]["prompt"]
-        assert expected in directions[-1]
-        assert revised["creative_copy"]["headline"] == edit.get("headline", "Light your desk")
+        assert directions == []
+        assert revised["creative_copy"]["headline"] == edit.get("headline", original["creative_copy"]["headline"])
         with png(revised) as image:
             assert image.size == (640, 360)
     assert len(visuals) == actual_calls + 3

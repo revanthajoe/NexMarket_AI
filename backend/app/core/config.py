@@ -77,7 +77,7 @@ class Settings(BaseSettings):
 
     # ── Image Generation ──────────────────────────────────────────
     # "local"  → SDXL background art + deterministic composer typesetting
-    IMAGE_PROVIDER: Literal["openai", "stability", "mock", "local"] = "mock"
+    IMAGE_PROVIDER: Literal["openai", "mock", "local"] = "mock"
     STABILITY_API_KEY: str = ""
 
     # ── Generative text/vision provider ───────────────────────────
@@ -198,7 +198,7 @@ class Settings(BaseSettings):
     POSTER_ART_DIRECTION_ENABLED: bool = False
     POSTER_ART_DIRECTION_VISION: bool = False
     POSTER_BACKGROUND_RETRIES: int = Field(default=1, ge=0, le=2)
-    SDXL_INFERENCE_STEPS: int = 28
+    SDXL_INFERENCE_STEPS: int = 16
     SDXL_LORA_PATH: str = "./ml/lora/sdxl_poster_lora.safetensors"
     SDXL_LORA_MIN_EXAMPLES: int = 8
 
@@ -222,7 +222,7 @@ class Settings(BaseSettings):
     QWEN_VL_COMPUTE_DTYPE: Literal["bfloat16", "float16"] = "bfloat16"
     # Load the small sentiment/lead models at API startup. The large models
     # always load on first use.
-    AI_PREWARM_ON_STARTUP: bool = True
+    AI_PREWARM_ON_STARTUP: bool = False
     LSTM_MODEL_PATH: str = "./ml/lstm/engagement_lstm.pt"
     XGBOOST_MODEL_PATH: str = "./ml/xgboost_model/lead_model.json"
     SENTIMENT_MODEL: str = "cardiffnlp/twitter-xlm-roberta-base-sentiment"

@@ -17,8 +17,10 @@ export function hashPassword(password: string): string {
 
 export function verifyPassword(password: string, stored: string | undefined): boolean {
   if (!stored) return false;
-  const [scheme, saltHex, hashHex] = stored.split("$");
-  if (scheme !== "scrypt" || !saltHex || !hashHex) return false;
+  // Dotenv loaders can require escaped separators for values supplied via the environment.
+  const match = /^scrypt\$([0-9a-f]{32})\$([0-9a-f]{128})$/i.exec(stored.replaceAll("\\$", "$"));
+  if (!match) return false;
+  const [, saltHex, hashHex] = match;
   const expected = Buffer.from(hashHex, "hex");
   if (expected.length !== KEY_LENGTH) return false;
   const actual = scryptSync(password, Buffer.from(saltHex, "hex"), KEY_LENGTH);

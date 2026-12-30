@@ -170,6 +170,7 @@ async def n8n_trigger_campaign(
                                 platform=c.preferred_platform or "instagram",
                                 campaign_id=c.id,
                                 variation=0,
+                                **({"visual_source": "auto"} if settings.IMAGE_PROVIDER == "local" else {}),
                                 sdxl_model_version_id=sdxl_model_version_id,
                                 sdxl_lora_path=sdxl_lora_path,
                             )

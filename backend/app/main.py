@@ -3,12 +3,15 @@ NexMarket AI — FastAPI Application Entry Point
 """
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 
 from ai.gpu_guard import GpuBusyError
 from app.core.config import settings
@@ -68,14 +71,16 @@ async def lifespan(app: FastAPI):
     import os
     os.makedirs(settings.POSTER_UPLOAD_DIR, exist_ok=True)
 
+    from app.db.schema import ensure_schema, require_postgres_schema
+
     if settings.is_sqlite:
         # Alembic is the single schema authority (see app/db/schema.py). SQLite
         # dev databases used to be built with create_all, which let them drift
         # from the migrated PostgreSQL schema. WAL / synchronous / busy_timeout
         # are applied by the engine's "connect" listener in app.db.session.
-        from app.db.schema import ensure_schema
-
         await ensure_schema()
+    else:
+        await require_postgres_schema()
 
     from app.db.session import AsyncSessionLocal
     from app.services.model_metadata import register_runtime_models
@@ -94,8 +99,6 @@ async def lifespan(app: FastAPI):
         await recover_orphaned_pipelines(pipeline_db)
 
     # Pre-warm ML models in background (non-blocking)
-    import asyncio
-
     async def warm_models():
         # There are no `_load_*` helpers to import — both adapters go through
         # InferenceManager, which loads its model on the first call. The old
@@ -120,8 +123,7 @@ async def lifespan(app: FastAPI):
         except Exception as exc:
             logger.info("warmup_sentiment_skipped reason=%s", exc)
 
-    if settings.AI_PREWARM_ON_STARTUP:
-        asyncio.create_task(warm_models())
+    warmup = asyncio.create_task(warm_models(), name="model-warmup") if settings.AI_PREWARM_ON_STARTUP else None
 
     # Publishes due scheduled posts and syncs platform engagement.
     from app.services.posting.worker import start_worker
@@ -134,10 +136,18 @@ async def lifespan(app: FastAPI):
     worker_tasks = [*worker_tasks, asyncio.create_task(recovery_loop(), name="pipeline-recovery")]
 
     logger.info("nexmarket_started")
-    yield
-    for task in worker_tasks:
-        task.cancel()
-    logger.info("nexmarket_shutting_down")
+    if warmup is not None:
+        worker_tasks.append(warmup)
+    try:
+        yield
+    finally:
+        for task in worker_tasks:
+            task.cancel()
+        await asyncio.gather(*worker_tasks, return_exceptions=True)
+        from ai.inference_manager import inference_manager
+
+        await inference_manager.drain()
+        logger.info("nexmarket_shutting_down")
 
 
 def _docs_enabled() -> bool:
@@ -212,3 +222,16 @@ async def health():
         "llm_provider": settings.LLM_PROVIDER,
         "image_provider": settings.IMAGE_PROVIDER,
     }
+
+
+@app.get("/ready")
+async def readiness():
+    from app.db.session import engine
+
+    try:
+        async with asyncio.timeout(3):
+            async with engine.connect() as connection:
+                await connection.execute(text("SELECT 1"))
+    except (SQLAlchemyError, TimeoutError, OSError):
+        return JSONResponse(status_code=503, content={"status": "database_unavailable"})
+    return {"status": "ready"}

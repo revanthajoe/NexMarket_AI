@@ -15,6 +15,7 @@ from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
+from alembic.script import ScriptDirectory
 from sqlalchemy import create_engine, inspect
 from sqlalchemy.engine import Connection
 
@@ -90,3 +91,24 @@ def ensure_schema_sync(sync_url: str | None = None) -> str:
 
 async def ensure_schema() -> str:
     return await asyncio.to_thread(ensure_schema_sync)
+
+
+async def require_postgres_schema() -> None:
+    """Check PostgreSQL before application queries or background jobs run."""
+    if settings.is_sqlite:
+        return
+
+    from app.db.session import engine
+
+    expected = set(ScriptDirectory.from_config(alembic_config()).get_heads())
+    async with engine.connect() as connection:
+        installed = await connection.run_sync(
+            lambda sync: MigrationContext.configure(sync).get_current_heads()
+        )
+    if set(installed) != expected:
+        current = ", ".join(sorted(installed)) or "no Alembic revision"
+        heads = ", ".join(sorted(expected))
+        raise SchemaError(
+            f"PostgreSQL schema is at {current}; expected {heads}. "
+            "Back up the database and run `alembic upgrade head` before starting NexMarket."
+        )

@@ -40,3 +40,7 @@ Heavy models (SDXL, Qwen-VL, Qwen LLM) go through `ai/gpu_guard.py`: at most
 `AI_MAX_CONCURRENT_GPU_JOBS` run at once, and a request that waits longer than
 `AI_GPU_QUEUE_TIMEOUT_SECONDS` gets HTTP 503 with `Retry-After` instead of hanging. `ModelManager`
 still owns loading, swapping and per-model locking.
+
+The resident SDXL identity includes the requested adapter and registered model version. A configuration change reloads SDXL, including switching back to the base model. Cancellation leaves blocking work attached to its model lease until the worker thread exits. A timed-out vision request may return an unscored result while its worker retains the GPU slot. Lead scoring, sentiment and forecasting use CPU models without evicting the resident GPU model.
+
+Use a single API inference process per GPU. The RTX 3050 profile uses FP16 SDXL with CPU offload, 16 default preview steps and 4-bit Qwen. The poster editor can render from uploaded assets without a CUDA device. SDXL generation uses one reduced-size retry after a CUDA allocation failure and model cleanup.

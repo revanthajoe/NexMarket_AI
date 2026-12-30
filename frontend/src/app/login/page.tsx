@@ -5,7 +5,15 @@ import { Zap } from "lucide-react";
 
 /** Only same-site relative paths; anything else falls back to the dashboard. */
 function safeNext(raw: string | null): string {
-  if (raw && raw.startsWith("/") && !raw.startsWith("//") && !raw.startsWith("/\\")) return raw;
+  if (!raw?.startsWith("/")) return "/";
+  try {
+    const destination = new URL(raw, window.location.origin);
+    if (destination.origin === window.location.origin) {
+      return destination.href;
+    }
+  } catch {
+    return "/";
+  }
   return "/";
 }
 
