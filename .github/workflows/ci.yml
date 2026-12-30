@@ -48,7 +48,7 @@ jobs:
             backend/constraints.txt
 
       - name: Cache Hugging Face models
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .hf-cache
           key: hf-${{ runner.os }}-distilbert-sst2
