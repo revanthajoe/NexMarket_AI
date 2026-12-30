@@ -3,12 +3,20 @@ from __future__ import annotations
 
 import importlib.util
 import threading
+import time
 from pathlib import Path
 
 import httpx
 import pytest
+from app.core.poster_media import media_signature
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "serve_posters.py"
+KEY = "poster-test-key"
+
+
+def grant(name, expires=None):
+    expires = expires if expires is not None else int(time.time()) + 120
+    return {"expires": expires, "signature": media_signature(KEY, name, expires)}
 
 
 @pytest.fixture
@@ -24,7 +32,7 @@ def server(tmp_path):
     (posters / "notes.txt").write_text("secret notes")
     (posters / ".hidden.png").write_bytes(b"x")
     (tmp_path / "outside.png").write_bytes(b"outside the poster dir")
-    httpd = module.make_server(posters, port=0)
+    httpd = module.make_server(posters, port=0, key=KEY)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     yield f"http://127.0.0.1:{httpd.server_address[1]}"
@@ -33,15 +41,18 @@ def server(tmp_path):
 
 
 def test_serves_a_poster_image(server):
-    r = httpx.get(f"{server}/static/posters/final_a1_lamp.png")
+    r = httpx.get(f"{server}/static/posters/final_a1_lamp.png", params=grant("final_a1_lamp.png"))
     assert r.status_code == 200 and r.content == b"\x89PNG-fake-bytes"
     assert r.headers["content-type"] == "image/png"
     assert r.headers["x-content-type-options"] == "nosniff"
-    assert httpx.get(f"{server}/static/posters/photo.JPG").status_code == 200
+    assert httpx.get(f"{server}/static/posters/photo.JPG", params=grant("photo.JPG")).status_code == 200
+    assert httpx.get(f"{server}/static/posters/photo.JPG", params=grant("final_a1_lamp.png")).status_code == 404
+    assert httpx.get(f"{server}/static/posters/photo.JPG").status_code == 404
+    assert httpx.head(f"{server}/static/posters/photo.JPG", params=grant("photo.JPG", 1)).status_code == 404
 
 
 def test_head_works_without_a_body(server):
-    r = httpx.head(f"{server}/static/posters/final_a1_lamp.png")
+    r = httpx.head(f"{server}/static/posters/final_a1_lamp.png", params=grant("final_a1_lamp.png"))
     assert r.status_code == 200 and r.content == b""
     assert int(r.headers["content-length"]) == len(b"\x89PNG-fake-bytes")
 

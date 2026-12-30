@@ -9,10 +9,11 @@ import re
 import time
 from pathlib import Path
 from typing import Optional
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse, urlsplit, urlunsplit
 
 from app.core.config import settings
 from app.core.logging import get_logger
+from app.core.poster_media import GRANT_LIFETIME, media_signature, poster_file
 
 logger = get_logger(__name__)
 
@@ -66,11 +67,16 @@ def public_image_url(image_url: Optional[str]) -> tuple[Optional[str], Optional[
         return None, None
     parsed = urlparse(image_url)
     filename = Path(parsed.path).name
+    local_base = urlparse(settings.STATIC_BASE_URL)
+    local_paths = {f"{local_base.path.rstrip('/')}/posters/{filename}", f"/static/posters/{filename}"}
+    managed = parsed.path in local_paths and (
+        not parsed.netloc or parsed.netloc == local_base.netloc or poster_file(settings.POSTER_UPLOAD_DIR, filename) is not None
+    )
     public_base = (settings.PUBLIC_MEDIA_BASE_URL or "").strip().rstrip("/")
-    if public_base and filename:
-        candidate = f"{public_base}/posters/{filename}"
-    else:
-        candidate = image_url
+    if public_base and not managed:
+        return None, "The poster does not belong to the configured media origin. Nothing was sent."
+    delivery_base = public_base or settings.STATIC_BASE_URL.rstrip("/")
+    candidate = f"{delivery_base}/posters/{filename}" if managed else image_url
     host = urlparse(candidate).hostname or ""
     if _is_private_host(host):
         return None, (
@@ -80,7 +86,14 @@ def public_image_url(image_url: Optional[str]) -> tuple[Optional[str], Optional[
         )
     if urlparse(candidate).scheme != "https":
         return None, "The public image URL must use https. Nothing was sent."
-    return candidate, None
+    if not managed:
+        return candidate, None
+    if not settings.APP_API_KEY:
+        return None, "Poster delivery requires a configured APP_API_KEY. Nothing was sent."
+    expires = int(time.time()) + GRANT_LIFETIME
+    query = urlencode({"expires": expires, "signature": media_signature(settings.APP_API_KEY, filename, expires)})
+    target = urlsplit(candidate)
+    return urlunsplit(target._replace(query=query, fragment="")), None
 
 
 def _local_poster_path(image_url: Optional[str]) -> Optional[Path]:

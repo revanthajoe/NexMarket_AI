@@ -42,10 +42,8 @@ export class ApiError extends Error {
 }
 
 export function getApiOrigin(): string {
-  // Static media (/static/posters/...) is served unauthenticated by the backend
-  // directly. When the API base is the same-origin proxy (a relative path such
-  // as /api/backend), there is no backend origin to derive, so use the
-  // dedicated media origin instead.
+  // Resolve legacy non-poster media URLs. The studio fetches poster files
+  // through the same-origin owner-session proxy.
   const mediaOrigin = process.env.NEXT_PUBLIC_MEDIA_ORIGIN;
   if (activeBase.startsWith("/")) {
     return (mediaOrigin || "http://127.0.0.1:8000").replace(/\/$/, "");

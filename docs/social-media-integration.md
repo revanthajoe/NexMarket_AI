@@ -57,10 +57,14 @@ give them, so `http://localhost:8000/...` never works for them. `PUBLIC_MEDIA_BA
 the public internet — a real domain in front of the backend, or a tunnel
 (ngrok, etc.) during testing.
 
-The stored poster URL is `<STATIC_BASE_URL>/posters/<file>` (normally
-`http://localhost:8000/...`). In live mode, for Instagram, Facebook and
-WhatsApp, the publish path re-addresses the same file under
-`PUBLIC_MEDIA_BASE_URL` (`<PUBLIC_MEDIA_BASE_URL>/posters/<file>`). If the
+The studio loads poster files through its owner-session proxy. Existing
+`/static/posters/<file>` URLs require a delivery grant, so draft and revision
+URLs cannot be opened anonymously. Live Instagram, Facebook and WhatsApp
+publishing issues a one-hour signed HTTPS URL for the selected file. Point
+`PUBLIC_MEDIA_BASE_URL` at the backend's `/static` prefix or the signed-only
+`backend/scripts/serve_posters.py` tunnel target. The tunnel target needs the
+same `APP_API_KEY` as the backend. Keep delivery query strings out of any
+reverse-proxy access logs. If the
 result is still a localhost / private address, or not `https`, the post is
 refused **before** any platform call (a definite failure, retryable once the
 URL is fixed); see `public_image_url()` in `app/services/posting/meta.py`.

@@ -34,10 +34,10 @@ describe("PosterGalleryPage", () => {
     vi.mocked(api.posters.getByCampaign).mockResolvedValue([poster]);
     render(<PosterGalleryPage />);
     const thumb = await screen.findByAltText("seeded poster");
-    expect((thumb as HTMLImageElement).src).toBe("http://127.0.0.1:8020/static/posters/a.png");
+    expect(thumb.getAttribute("src")).toBe("/api/backend/poster-media/a.png");
     fireEvent.click(thumb);
     const full = screen.getByAltText("Full resolution") as HTMLImageElement;
-    expect(full.src).toBe("http://127.0.0.1:8020/static/posters/a.png");
+    expect(full.getAttribute("src")).toBe("/api/backend/poster-media/a.png");
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByAltText("Full resolution")).toBeNull();
   });

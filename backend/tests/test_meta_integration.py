@@ -66,10 +66,12 @@ def test_adapters_build_their_base_from_the_setting(monkeypatch):
 # ── public image URL ──────────────────────────────────────────────────────────
 
 def test_poster_url_is_readdressed_under_the_public_base(monkeypatch):
+    monkeypatch.setattr(settings, "APP_API_KEY", "poster-media-test")
     monkeypatch.setattr(settings, "PUBLIC_MEDIA_BASE_URL", "https://abc.trycloudflare.com/static/")
     url, err = meta.public_image_url("http://localhost:8000/static/posters/final_a1_lamp.png")
     assert err is None
-    assert url == "https://abc.trycloudflare.com/static/posters/final_a1_lamp.png"
+    assert url.startswith("https://abc.trycloudflare.com/static/posters/final_a1_lamp.png?expires=")
+    assert "&signature=" in url
 
 
 @pytest.mark.parametrize("stored", [
@@ -211,12 +213,14 @@ async def test_localhost_image_is_refused_before_the_adapter_is_called(live, mon
 
 @pytest.mark.asyncio
 async def test_public_url_is_what_the_adapter_receives(live, monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "APP_API_KEY", "poster-media-test")
     monkeypatch.setattr(settings, "PUBLIC_MEDIA_BASE_URL", "https://pub.example.com/static")
     _png(tmp_path, "x.png", (1080, 1080))
     row = await _post_row("facebook")
     status, _error, _payload = await _publish(row, "hello", "http://localhost:8000/static/posters/x.png")
     assert status == "posted"
-    assert [p.image_url for p in live] == ["https://pub.example.com/static/posters/x.png"]
+    assert len(live) == 1
+    assert live[0].image_url.startswith("https://pub.example.com/static/posters/x.png?expires=")
 
 
 @pytest.mark.asyncio
@@ -230,6 +234,7 @@ async def test_telegram_is_not_rewritten_or_refused(live, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_instagram_preflight_failure_sends_nothing(live, monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "APP_API_KEY", "poster-media-test")
     monkeypatch.setattr(settings, "PUBLIC_MEDIA_BASE_URL", "https://pub.example.com/static")
     _png(tmp_path, "story.png", (1080, 1920))
     row = await _post_row("instagram")

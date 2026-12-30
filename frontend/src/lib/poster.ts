@@ -6,12 +6,14 @@ const API_ORIGIN = (process.env.NEXT_PUBLIC_API_URL?.replace("/api/v1", "")
 
 /**
  * Normalize a poster image_url from the API into a browser-loadable URL.
- * - Absolute URLs (http/https) → returned as-is
- * - Relative paths → prefixed with API origin
- * - Avoids double-slash or double hostname issues
+ * Locally stored poster files are fetched through the owner-session proxy,
+ * including URLs saved before private media was introduced.
  */
 export function getPosterImageUrl(imageUrl: string): string {
   if (!imageUrl) return "";
+  const url = new URL(imageUrl, "http://localhost");
+  const file = /^\/static\/posters\/([\w.-]+)$/.exec(url.pathname)?.[1];
+  if (file) return `/api/backend/poster-media/${encodeURIComponent(file)}`;
   if (imageUrl.startsWith("http://") || imageUrl.startsWith("https://")) {
     const parsed = new URL(imageUrl);
     if (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1") {

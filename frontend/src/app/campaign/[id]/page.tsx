@@ -1034,7 +1034,7 @@ function PosterTab({ posters, evaluations, selectedPosterId, onSelect, feedback,
                     src={p.image_url}
                     provider={p.provider}
                     alt={`Final Poster V${p.version}`}
-                    onClick={() => setLightbox(p.image_url)}
+                    onClick={() => setLightbox(getPosterImageUrl(p.image_url))}
                   />
                 </div>
               </div>

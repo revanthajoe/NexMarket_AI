@@ -44,3 +44,26 @@ still owns loading, swapping and per-model locking.
 The resident SDXL identity includes the requested adapter and registered model version. A configuration change reloads SDXL, including switching back to the base model. Cancellation leaves blocking work attached to its model lease until the worker thread exits. A timed-out vision request may return an unscored result while its worker retains the GPU slot. Lead scoring, sentiment and forecasting use CPU models without evicting the resident GPU model.
 
 Use a single API inference process per GPU. The RTX 3050 profile uses FP16 SDXL with CPU offload, 16 default preview steps and 4-bit Qwen. The poster editor can render from uploaded assets without a CUDA device. SDXL generation uses one reduced-size retry after a CUDA allocation failure and model cleanup.
+
+## Docker poster lifecycle check
+
+Build the backend image with the Compose GPU override and populate the host Hugging
+Face cache with the registered Qwen, SDXL and Qwen-VL weights. Set
+`$env:HF_CACHE_HOST` to that cache directory. With the default image tag, run
+this PowerShell command from the project directory.
+
+```powershell
+docker run --rm --gpus all --network none `
+  --mount "type=bind,source=$env:HF_CACHE_HOST,target=/root/.cache/huggingface,readonly" `
+  -e HF_HUB_OFFLINE=1 -e PYTHONPATH=/app -e APP_ENV=development `
+  -e APP_API_KEY=isolated-poster-validation -e USE_SQLITE_FALLBACK=true `
+  -e SQLITE_DB_PATH=/tmp/poster-check.db -e POSTER_UPLOAD_DIR=/tmp/posters `
+  -e IMAGE_PROVIDER=local -e SOCIAL_MODE=mock `
+  -e WORKER_IN_PROCESS=false -e SCHEDULER_ENABLED=false `
+  nexmarket-backend:local python benchmarks/poster_gpu_lifecycle.py
+```
+
+Each of two cycles generates copy and artwork, checks authenticated image access,
+scores the image, revises the poster, waits for mock posting, and verifies that
+the model manager has unloaded every service. The benchmark uses disposable SQLite
+and reports per-stage runtime, peak Torch CUDA reservations and peak process RSS.

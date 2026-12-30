@@ -141,8 +141,20 @@ test("owner can create and edit a campaign, then publish in mock mode", { timeou
     assert.equal(posts.length, 1);
     assert.equal(posts[0].status, "posted");
     assert.equal(posts[0].is_mock, true);
+    const generated = await page.request.post(`${frontendOrigin}/api/backend/posters/generate`, {
+      data: { campaign_id: cid, variations: 1 },
+    });
+    assert.equal(generated.status(), 200, await generated.text());
+    const [draft] = await generated.json();
+    const legacyPath = new URL(draft.image_url).pathname;
+    const draftUrl = `${frontendOrigin}/api/backend/poster-media/${legacyPath.split("/").at(-1)}`;
+    assert.equal((await page.request.get(`${backendOrigin}${legacyPath}`)).status(), 404);
+    const media = await page.request.get(draftUrl);
+    assert.equal(media.status(), 200);
+    assert.match(media.headers()["content-type"], /^image\/png/);
     await page.request.post(`${frontendOrigin}/api/auth/logout`);
     assert.equal((await page.request.get(historyUrl)).status(), 401);
+    assert.equal((await page.request.head(draftUrl)).status(), 401);
   } finally {
     await browser?.close();
     for (const server of servers.reverse()) stop(server);
