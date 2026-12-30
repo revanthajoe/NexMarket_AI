@@ -36,7 +36,7 @@ jobs:
       TEST_POSTGRES_ADMIN_URL: postgresql://postgres:postgres@localhost:5432/postgres
       HF_HOME: ${{ github.workspace }}/.hf-cache
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: actions/setup-python@v5
         with:
@@ -84,7 +84,7 @@ jobs:
       run:
         working-directory: frontend
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: actions/setup-node@v4
         with:
